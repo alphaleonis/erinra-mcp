@@ -100,6 +100,9 @@ pub struct Link {
     pub content: Option<String>,
 }
 
+/// The relation whose link archives its target. Matching is exact and case-sensitive.
+pub const SUPERSEDES: &str = "supersedes";
+
 /// A name with its usage count (for `discover`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NameCount {

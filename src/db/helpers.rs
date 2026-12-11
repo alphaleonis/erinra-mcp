@@ -157,6 +157,26 @@ pub(super) fn insert_tags(
     Ok(())
 }
 
+/// Archives an active memory and writes its `archived` tombstone for sync.
+///
+/// Returns whether the memory was archived. It returns false, and writes nothing, when the memory
+/// is already archived or does not exist.
+pub(super) fn archive_memory(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<bool> {
+    let archived = conn.execute(
+        "UPDATE memories SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         WHERE id = ?1 AND archived_at IS NULL",
+        [id],
+    )? == 1;
+    if archived {
+        conn.execute(
+            "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action) \
+             VALUES ('memory', ?1, 'archived')",
+            [id],
+        )?;
+    }
+    Ok(archived)
+}
+
 /// Map a database row to a Link struct.
 pub(super) fn map_link(row: &rusqlite::Row) -> rusqlite::Result<Link> {
     Ok(Link {

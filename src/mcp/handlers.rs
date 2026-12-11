@@ -107,6 +107,7 @@ impl ErinraServer {
     /// Create a new memory. Always creates, never overwrites.
     /// Returns the new ID and top similar existing memories so you can
     /// detect duplicates, contradictions, or related knowledge.
+    /// A supersedes link in `links` archives its target memory.
     #[tool(name = "store")]
     pub(crate) async fn tool_store(
         &self,
@@ -172,6 +173,8 @@ impl ErinraServer {
 
     /// Create a directed relationship between two memories.
     /// Common relations: supersedes, related_to, caused_by, context_for.
+    /// A supersedes link also archives the target memory; unlink does not unarchive it.
+    /// A supersedes link from an archived memory to an active one is rejected.
     #[tool(name = "link")]
     pub(crate) async fn tool_link(
         &self,
@@ -184,6 +187,7 @@ impl ErinraServer {
                 .await
         );
         tracing::info!(tool = "link", id = %link.id, source = %link.source_id, target = %link.target_id, relation = %link.relation, "link created");
+        self.refresh_instructions();
         json_result(&link)
     }
 

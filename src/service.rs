@@ -906,6 +906,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn store_supersedes_link_excludes_target_from_similar() {
+        let svc = test_service();
+        let content = "deploy script uses rsync";
+        let store = |links: Vec<(String, String)>| {
+            svc.store(StoreRequest {
+                content: content.into(),
+                memory_type: None,
+                projects: vec![],
+                tags: vec![],
+                links,
+            })
+        };
+
+        let old = store(vec![]).await.unwrap();
+        let related = store(vec![(old.id.clone(), "related_to".into())])
+            .await
+            .unwrap();
+        assert!(related.similar.iter().any(|(m, _)| m.id == old.id));
+
+        let newer = store(vec![(old.id.clone(), "supersedes".into())])
+            .await
+            .unwrap();
+        assert!(newer.similar.iter().all(|(m, _)| m.id != old.id));
+        assert!(newer.similar.iter().any(|(m, _)| m.id == related.id));
+    }
+
+    #[tokio::test]
     async fn search_applies_config_content_max_length() {
         let db = Database::open_in_memory(&DbConfig::default()).unwrap();
         let embedder = Arc::new(MockEmbedder::new(768));

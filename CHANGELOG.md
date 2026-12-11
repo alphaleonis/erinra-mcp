@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 - Dependency updates: rusqlite 0.44 (bundled SQLite 3.55), notify 9, sysinfo 0.40, rmcp 3.13, fastembed 7.8, plus compatible updates across the Rust and dashboard dependency trees. Search results can differ slightly from v0.3.0 for the same query; `erinra reembed` recomputes stored embeddings with the new runtime.
 - The dashboard is built with Node 26, SvelteKit 3, Vite 8 and TypeScript 6.
 - An `ERINRA_*` environment variable with a value that does not parse (e.g. `ERINRA_WEB_PORT=abc`, or `ERINRA_SYNC_ENABLED=1` instead of `true`) now fails config loading with an error naming the variable. Previously the value was ignored with a log warning.
+- A `supersedes` link, created with `link` or through `store`'s `links`, now archives the target memory in the same step, as `merge` does, so the replaced memory no longer shows up in default `search`, `list`, `context` or `store` similar results. It stays reachable through `get` and `include_archived`, and the archive syncs to other machines. `unlink` does not unarchive it; use the dashboard's unarchive. Linking to an already-archived memory leaves it archived. A separate `archive` call after a `supersedes` link is no longer needed, and it fails because the memory is already archived. A `supersedes` link from an archived memory to an active one is rejected, because it would hide both.
 
 ## v0.3.0 - 2026-10-04
 

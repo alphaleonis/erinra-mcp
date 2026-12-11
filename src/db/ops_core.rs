@@ -15,8 +15,8 @@ use uuid::Uuid;
 use super::Database;
 use super::error::{DbError, DbResult};
 use super::helpers::{
-    build_base_filter, embedding_to_bytes, fill_projects_and_tags, insert_projects, insert_tags,
-    map_link, map_memory_row,
+    archive_memory, build_base_filter, embedding_to_bytes, fill_projects_and_tags, insert_projects,
+    insert_tags, map_link, map_memory_row,
 };
 use super::types::*;
 
@@ -25,6 +25,8 @@ impl Database {
 
     /// Insert a new memory with its projects, tags, links, and embedding.
     /// Returns the generated UUID.
+    ///
+    /// A `supersedes` link archives its target, as in [`Database::link`].
     pub fn store(&self, p: &StoreParams) -> DbResult<String> {
         // Safety net: enforce limit regardless of caller (MCP, import, etc.).
         let max = self.max_content_size();
@@ -82,6 +84,9 @@ impl Database {
             for &&(target_id, relation) in &unique_links {
                 let link_id = Uuid::new_v4().to_string();
                 stmt.execute(rusqlite::params![link_id, id, target_id, relation])?;
+                if relation == SUPERSEDES {
+                    archive_memory(&tx, target_id)?;
+                }
             }
         }
 
@@ -260,16 +265,7 @@ impl Database {
             Some(None) => {} // active memory, proceed
         }
 
-        tx.execute(
-            "UPDATE memories SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
-            [id],
-        )?;
-
-        tx.execute(
-            "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action) \
-             VALUES ('memory', ?1, 'archived')",
-            [id],
-        )?;
+        archive_memory(&tx, id)?;
 
         let new_archived_at: String = tx.query_row(
             "SELECT archived_at FROM memories WHERE id = ?1",
@@ -606,22 +602,13 @@ impl Database {
         // Archive each source and create a supersedes link.
         let mut archived = Vec::with_capacity(p.source_ids.len());
         for &source_id in p.source_ids {
-            tx.execute(
-                "UPDATE memories SET archived_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
-                 WHERE id = ?1 AND archived_at IS NULL",
-                [source_id],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action) \
-                 VALUES ('memory', ?1, 'archived')",
-                [source_id],
-            )?;
+            archive_memory(&tx, source_id)?;
 
             let link_id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO links (id, source_id, target_id, relation) \
-                 VALUES (?1, ?2, ?3, 'supersedes')",
-                rusqlite::params![link_id, new_id, source_id],
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![link_id, new_id, source_id, SUPERSEDES],
             )?;
 
             archived.push(source_id.to_string());
@@ -638,6 +625,16 @@ impl Database {
     // ── link / unlink ────────────────────────────────────────────────────
 
     /// Create a directional link between two memories.
+    ///
+    /// A `supersedes` link also archives the target, as `merge` does, so default search, list
+    /// and similar-memory results exclude the replaced memory.
+    ///
+    /// # Errors
+    ///
+    /// - `InvalidInput` when source and target are the same memory, or the relation is empty.
+    /// - `NotFound` when the source or the target memory does not exist.
+    /// - `DuplicateLink` when the same source, target and relation are already linked.
+    /// - `AlreadyArchived` for a `supersedes` link from an archived source to an active target.
     pub fn link(&self, source_id: &str, target_id: &str, relation: &str) -> DbResult<Link> {
         if source_id == target_id {
             return Err(DbError::InvalidInput {
@@ -652,19 +649,33 @@ impl Database {
 
         let tx = self.conn().unchecked_transaction()?;
 
-        // Validate both memories exist.
-        for (label, mem_id) in [("source memory", source_id), ("target memory", target_id)] {
-            let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
-                [mem_id],
-                |row| row.get(0),
-            )?;
-            if !exists {
-                return Err(DbError::NotFound {
+        // Validate both memories exist, and note whether each is archived.
+        let is_archived = |label: &'static str, mem_id: &str| -> DbResult<bool> {
+            let archived_at: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT archived_at FROM memories WHERE id = ?1",
+                    [mem_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match archived_at {
+                Some(archived_at) => Ok(archived_at.is_some()),
+                None => Err(DbError::NotFound {
                     entity: label,
                     id: mem_id.to_string(),
-                });
+                }),
             }
+        };
+        let source_archived = is_archived("source memory", source_id)?;
+        let target_archived = is_archived("target memory", target_id)?;
+
+        // Archiving an active target for an archived replacement would leave neither memory in
+        // default retrieval.
+        if relation == SUPERSEDES && source_archived && !target_archived {
+            return Err(DbError::AlreadyArchived {
+                id: source_id.to_string(),
+                operation: "add a supersedes link from".into(),
+            });
         }
 
         let id = Uuid::new_v4().to_string();
@@ -683,6 +694,10 @@ impl Database {
             });
         }
         insert_result?;
+
+        if relation == SUPERSEDES {
+            archive_memory(&tx, target_id)?;
+        }
 
         let created_at: String =
             tx.query_row("SELECT created_at FROM links WHERE id = ?1", [&id], |row| {
@@ -3263,5 +3278,355 @@ mod tests {
             0,
             "hard delete must remove the vec row via the delete trigger"
         );
+    }
+
+    // ── supersedes link tests ────────────────────────────────────────────
+
+    fn store_text(db: &Database, emb: &MockEmbedder, content: &str) -> String {
+        db.store(&StoreParams {
+            content,
+            memory_type: None,
+            projects: &[],
+            tags: &[],
+            links: &[],
+            embedding: &test_embedding(emb, content),
+        })
+        .unwrap()
+    }
+
+    fn memory_tombstone_count(db: &Database, id: &str) -> i64 {
+        db.conn()
+            .query_row(
+                "SELECT COUNT(*) FROM tombstones \
+                 WHERE entity_type = 'memory' AND entity_id = ?1 AND action = 'archived'",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    const ARCHIVE_SENTINEL: &str = "2000-01-01T00:00:00.000Z";
+
+    /// Sets the archive time and tombstone time to a fixed value that no write in the test can
+    /// produce, so any rewrite of either is visible.
+    fn pin_archive_to_sentinel(db: &Database, id: &str) {
+        db.conn()
+            .execute(
+                "UPDATE memories SET archived_at = ?1 WHERE id = ?2",
+                [ARCHIVE_SENTINEL, id],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE tombstones SET timestamp = ?1 WHERE entity_type = 'memory' AND entity_id = ?2",
+                [ARCHIVE_SENTINEL, id],
+            )
+            .unwrap();
+    }
+
+    fn assert_archive_is_sentinel(db: &Database, id: &str) {
+        let fetched = db.get(&[id]).unwrap();
+        assert_eq!(
+            fetched[0].memory.archived_at.as_deref(),
+            Some(ARCHIVE_SENTINEL)
+        );
+        let timestamp: String = db
+            .conn()
+            .query_row(
+                "SELECT timestamp FROM tombstones WHERE entity_type = 'memory' AND entity_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(timestamp, ARCHIVE_SENTINEL);
+    }
+
+    /// Returns whether default search, list and find_similar each return `id` for `query`.
+    fn default_retrieval_finds(
+        db: &Database,
+        emb: &MockEmbedder,
+        query: &str,
+        id: &str,
+    ) -> [bool; 3] {
+        let query_embedding = emb.embed_query(query).unwrap();
+        let in_search = db
+            .search(&SearchParams {
+                query,
+                query_embedding: &query_embedding,
+                ..Default::default()
+            })
+            .unwrap()
+            .results
+            .iter()
+            .any(|h| h.memory.id == id);
+        let in_list = db
+            .list(&ListParams::default())
+            .unwrap()
+            .memories
+            .iter()
+            .any(|m| m.id == id);
+        let in_similar = db
+            .find_similar(&test_embedding(emb, query), 10, &[], None)
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m.id == id);
+        [in_search, in_list, in_similar]
+    }
+
+    #[test]
+    fn link_supersedes_hides_target_from_default_search_list_and_similar() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let query = "deploy script uses rsync";
+        let old = store_text(&db, &emb, query);
+        let new = store_text(&db, &emb, "deploy script uses rclone");
+        assert_eq!(default_retrieval_finds(&db, &emb, query, &old), [true; 3]);
+
+        db.link(&new, &old, "supersedes").unwrap();
+
+        assert_eq!(default_retrieval_finds(&db, &emb, query, &old), [false; 3]);
+    }
+
+    #[test]
+    fn link_supersedes_target_still_reachable_by_get_and_include_archived() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "cache lives in redis");
+        let new = store_text(&db, &emb, "cache lives in valkey");
+
+        db.link(&new, &old, "supersedes").unwrap();
+
+        let fetched = db.get(&[&old]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_some());
+        assert_eq!(fetched[0].incoming_links.len(), 1);
+
+        let with_archived = FilterParams {
+            include_archived: true,
+            ..Default::default()
+        };
+        let listed = db
+            .list(&ListParams {
+                filter: with_archived,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(listed.memories.iter().any(|m| m.id == old));
+
+        let query = "cache lives in redis";
+        let query_embedding = emb.embed_query(query).unwrap();
+        let hits = db
+            .search(&SearchParams {
+                query,
+                query_embedding: &query_embedding,
+                filter: FilterParams {
+                    include_archived: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap()
+            .results;
+        assert!(hits.iter().any(|h| h.memory.id == old));
+    }
+
+    #[test]
+    fn link_supersedes_writes_archive_tombstone() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old fact");
+        let new = store_text(&db, &emb, "new fact");
+
+        db.link(&new, &old, "supersedes").unwrap();
+
+        assert_eq!(memory_tombstone_count(&db, &old), 1);
+        assert_eq!(memory_tombstone_count(&db, &new), 0);
+    }
+
+    #[test]
+    fn link_supersedes_already_archived_target_leaves_archive_untouched() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "archived first");
+        let new = store_text(&db, &emb, "replacement");
+        db.archive(&old).unwrap();
+        pin_archive_to_sentinel(&db, &old);
+
+        let link = db.link(&new, &old, "supersedes").unwrap();
+
+        assert_eq!(link.relation, "supersedes");
+        assert_archive_is_sentinel(&db, &old);
+    }
+
+    #[test]
+    fn link_non_supersedes_relation_leaves_target_active() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let target = store_text(&db, &emb, "target");
+        let source = store_text(&db, &emb, "source");
+
+        db.link(&source, &target, "related_to").unwrap();
+
+        let fetched = db.get(&[&target]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_none());
+        assert_eq!(memory_tombstone_count(&db, &target), 0);
+    }
+
+    #[test]
+    fn link_supersedes_from_archived_source_is_rejected() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let target = store_text(&db, &emb, "current fact");
+        let source = store_text(&db, &emb, "retired fact");
+        db.archive(&source).unwrap();
+
+        let err = db.link(&source, &target, "supersedes").unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::AlreadyArchived { ref id, ref operation }
+                if id == &source && operation == "add a supersedes link from"
+        ));
+        assert_eq!(
+            err.to_string(),
+            format!("cannot add a supersedes link from archived memory '{source}'")
+        );
+
+        let fetched = db.get(&[&target]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_none());
+        assert!(fetched[0].incoming_links.is_empty());
+        assert_eq!(memory_tombstone_count(&db, &target), 0);
+    }
+
+    #[test]
+    fn link_supersedes_between_archived_memories_succeeds_without_archiving() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "oldest fact");
+        let newer = store_text(&db, &emb, "retired fact");
+        db.archive(&old).unwrap();
+        db.archive(&newer).unwrap();
+        pin_archive_to_sentinel(&db, &old);
+
+        let link = db.link(&newer, &old, "supersedes").unwrap();
+
+        assert_eq!(link.relation, "supersedes");
+        assert_archive_is_sentinel(&db, &old);
+        let fetched = db.get(&[&old]).unwrap();
+        assert_eq!(fetched[0].incoming_links.len(), 1);
+    }
+
+    #[test]
+    fn link_non_supersedes_from_archived_source_succeeds() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let target = store_text(&db, &emb, "current fact");
+        let source = store_text(&db, &emb, "retired fact");
+        db.archive(&source).unwrap();
+
+        db.link(&source, &target, "related_to").unwrap();
+
+        let fetched = db.get(&[&target]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_none());
+        assert_eq!(fetched[0].incoming_links.len(), 1);
+    }
+
+    #[test]
+    fn unlink_supersedes_keeps_target_archived() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old");
+        let new = store_text(&db, &emb, "new");
+
+        let link = db.link(&new, &old, "supersedes").unwrap();
+        db.unlink_by_id(&link.id).unwrap();
+
+        let fetched = db.get(&[&old]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_some());
+    }
+
+    #[test]
+    fn store_supersedes_link_archives_target_with_tombstone() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old fact");
+
+        let new = db
+            .store(&StoreParams {
+                content: "new fact",
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                links: &[(&old, "supersedes")],
+                embedding: &test_embedding(&emb, "new fact"),
+            })
+            .unwrap();
+
+        let fetched = db.get(&[&old]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_some());
+        assert_eq!(fetched[0].incoming_links[0].source_id, new);
+        assert_eq!(memory_tombstone_count(&db, &old), 1);
+        assert_eq!(memory_tombstone_count(&db, &new), 0);
+    }
+
+    #[test]
+    fn store_supersedes_link_hides_target_from_default_search_list_and_similar() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let query = "deploy script uses rsync";
+        let old = store_text(&db, &emb, query);
+        assert_eq!(default_retrieval_finds(&db, &emb, query, &old), [true; 3]);
+
+        db.store(&StoreParams {
+            content: "deploy script uses rclone",
+            memory_type: None,
+            projects: &[],
+            tags: &[],
+            links: &[(&old, "supersedes")],
+            embedding: &test_embedding(&emb, "deploy script uses rclone"),
+        })
+        .unwrap();
+
+        assert_eq!(default_retrieval_finds(&db, &emb, query, &old), [false; 3]);
+    }
+
+    #[test]
+    fn store_supersedes_link_to_archived_target_leaves_archive_untouched() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "archived first");
+        db.archive(&old).unwrap();
+        pin_archive_to_sentinel(&db, &old);
+
+        db.store(&StoreParams {
+            content: "replacement",
+            memory_type: None,
+            projects: &[],
+            tags: &[],
+            links: &[(&old, "supersedes")],
+            embedding: &test_embedding(&emb, "replacement"),
+        })
+        .unwrap();
+
+        assert_archive_is_sentinel(&db, &old);
+    }
+
+    #[test]
+    fn store_non_supersedes_link_leaves_target_active() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let target = store_text(&db, &emb, "target");
+
+        db.store(&StoreParams {
+            content: "source",
+            memory_type: None,
+            projects: &[],
+            tags: &[],
+            links: &[(&target, "related_to")],
+            embedding: &test_embedding(&emb, "source"),
+        })
+        .unwrap();
+
+        let fetched = db.get(&[&target]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_none());
+        assert_eq!(memory_tombstone_count(&db, &target), 0);
     }
 }

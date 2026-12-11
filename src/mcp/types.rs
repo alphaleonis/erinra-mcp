@@ -68,7 +68,8 @@ pub(crate) struct StoreInput {
 pub(crate) struct StoreLinkInput {
     /// UUID of the target memory.
     pub target_id: String,
-    /// Relationship type (e.g. related_to, caused_by, context_for).
+    /// Relationship type (e.g. supersedes, related_to, caused_by, context_for).
+    /// A supersedes link archives the target memory.
     pub relation: String,
 }
 
@@ -123,6 +124,7 @@ pub(crate) struct LinkInput {
     /// UUID of the target memory.
     pub target_id: String,
     /// Relationship type (e.g. supersedes, related_to, caused_by, context_for).
+    /// A supersedes link archives the target memory.
     pub relation: String,
 }
 

@@ -994,4 +994,63 @@ mod tests {
             "imported memory should be findable via search after round-trip"
         );
     }
+
+    #[test]
+    fn link_supersedes_archive_converges_through_sync() {
+        let src = test_db();
+        let emb = mock_embedder();
+        let mut ids = Vec::new();
+        for content in ["old deploy notes", "new deploy notes"] {
+            ids.push(
+                src.store(&StoreParams {
+                    content,
+                    memory_type: None,
+                    projects: &[],
+                    tags: &[],
+                    links: &[],
+                    embedding: &test_embedding(&emb, content),
+                })
+                .unwrap(),
+            );
+        }
+        let (old, new) = (&ids[0], &ids[1]);
+
+        let dst = test_db();
+        let import_all_memories = |memories: &[Memory]| {
+            for m in memories {
+                dst.import_memory(&ImportMemoryParams {
+                    id: &m.id,
+                    content: &m.content,
+                    memory_type: m.memory_type.as_deref(),
+                    projects: &[],
+                    tags: &[],
+                    created_at: &m.created_at,
+                    updated_at: &m.updated_at,
+                    archived_at: m.archived_at.as_deref(),
+                    embedding: &test_embedding(&emb, &m.content),
+                })
+                .unwrap();
+            }
+        };
+        import_all_memories(&src.export_memories(None).unwrap());
+        assert!(dst.get(&[old]).unwrap()[0].memory.archived_at.is_none());
+
+        src.link(new, old, "supersedes").unwrap();
+
+        // Archiving leaves updated_at unchanged, so the memory import skips the row and the
+        // tombstone carries the archive.
+        import_all_memories(&src.export_memories(None).unwrap());
+        for link in src.export_links(None).unwrap() {
+            dst.import_link(&link).unwrap();
+        }
+        for tombstone in src.export_tombstones(90).unwrap() {
+            dst.apply_tombstone(&tombstone).unwrap();
+        }
+
+        let fetched = dst.get(&[old]).unwrap();
+        assert!(fetched[0].memory.archived_at.is_some());
+        assert_eq!(fetched[0].incoming_links.len(), 1);
+        assert_eq!(fetched[0].incoming_links[0].relation, "supersedes");
+        assert!(dst.get(&[new]).unwrap()[0].memory.archived_at.is_none());
+    }
 }
