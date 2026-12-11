@@ -376,7 +376,7 @@ erinra/
     embedding/      # fastembed wrapper, embedding + reranker model management
     sync/           # JSONL export/import, background sync (filesystem watching + polling)
     web/            # Axum web server, dashboard SPA, daemon coordination, auth, MCP HTTP endpoint
-  web/              # SvelteKit 2 + Svelte 5 + Tailwind CSS 4 frontend SPA
+  web/              # SvelteKit 3 + Svelte 5 + Tailwind CSS 4 frontend SPA
 ```
 
 ## Design Principles

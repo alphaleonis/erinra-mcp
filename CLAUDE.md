@@ -55,7 +55,7 @@ erinra/
       auth.rs            # Bearer token middleware, token generation
       daemon.rs          # DaemonState, state file locking, spawn/join/cleanup
       routes.rs          # REST API handlers for dashboard
-  web/                   # SvelteKit 2 + Svelte 5 + Tailwind CSS 4 frontend SPA
+  web/                   # SvelteKit 3 + Svelte 5 + Tailwind CSS 4 frontend SPA
 ```
 
 Rust 2024 edition. Key dependencies: `rusqlite`, `fastembed`, `sqlite-vec` (static), `rmcp` + `schemars` (MCP server, stdio + HTTP transports), `axum` + `tower-http` (web server), `reqwest` (relay HTTP client), `uuid`, `serde`/`serde_json`, `flate2`, `clap`, `tracing`, `anyhow`/`thiserror` (error handling), `rand` (auth token generation).

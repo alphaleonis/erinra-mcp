@@ -1,6 +1,6 @@
 <script lang="ts">
 	import '../app.css';
-	import { initAuthFromUrl } from '$lib/api';
+	import { initAuthFromUrl } from '#lib/api.ts';
 
 	initAuthFromUrl();
 

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createMemoryBrowser, type RouterAdapter } from './memory-browser.svelte';
-import type { ListResult, DiscoverResult, SearchResult } from '$lib/api';
+import type { ListResult, DiscoverResult, SearchResult } from '#lib/api.ts';
 
 function mockRouter(): RouterAdapter & { lastUrl: string | null } {
 	const router = {

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, cleanup, within, fireEvent } from '@testing-library/svelte';
 import MemoryList from './MemoryList.svelte';
-import type { Memory } from '$lib/api';
+import type { Memory } from '#lib/api.ts';
 
 afterEach(cleanup);
 

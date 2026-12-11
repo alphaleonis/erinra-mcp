@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { FilterKind } from '$lib/stores/memory-browser.svelte';
+	import type { FilterKind } from '#lib/stores/memory-browser.svelte.ts';
 
 	interface NameCount {
 		name: string;

@@ -1,7 +1,7 @@
 <script lang="ts">
-	import type { Memory } from '$lib/api';
-	import { Checkbox } from '$lib/components/ui/checkbox';
-	import * as Tooltip from '$lib/components/ui/tooltip';
+	import type { Memory } from '#lib/api.ts';
+	import { Checkbox } from '#lib/components/ui/checkbox/index.ts';
+	import * as Tooltip from '#lib/components/ui/tooltip/index.ts';
 	import ArchiveIcon from '@lucide/svelte/icons/archive';
 	import ArchiveRestoreIcon from '@lucide/svelte/icons/archive-restore';
 

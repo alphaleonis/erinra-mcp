@@ -1,18 +1,18 @@
 <script lang="ts">
-	import Sidebar from '$lib/components/Sidebar.svelte';
-	import FilterBar from '$lib/components/FilterBar.svelte';
-	import MemoryList from '$lib/components/MemoryList.svelte';
-	import Pagination from '$lib/components/Pagination.svelte';
-	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import { createMemoryBrowser } from '$lib/stores/memory-browser.svelte';
-	import { archiveMemory, unarchiveMemory, bulkArchiveMemories, bulkUnarchiveMemories } from '$lib/api';
-	import * as Tooltip from '$lib/components/ui/tooltip';
+	import Sidebar from '#lib/components/Sidebar.svelte';
+	import FilterBar from '#lib/components/FilterBar.svelte';
+	import MemoryList from '#lib/components/MemoryList.svelte';
+	import Pagination from '#lib/components/Pagination.svelte';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import { createMemoryBrowser } from '#lib/stores/memory-browser.svelte.ts';
+	import { archiveMemory, unarchiveMemory, bulkArchiveMemories, bulkUnarchiveMemories } from '#lib/api.ts';
+	import * as Tooltip from '#lib/components/ui/tooltip/index.ts';
 	import ArchiveIcon from '@lucide/svelte/icons/archive';
 	import ListChecksIcon from '@lucide/svelte/icons/list-checks';
 	import XIcon from '@lucide/svelte/icons/x';
 	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 
 	let sidebarOpen: boolean = $state(false);
 	let searchInput: string = $state('');
@@ -110,8 +110,8 @@
 
 	const browser = createMemoryBrowser({
 		router: {
-			navigate: (url, opts) => goto(url || '/', { replaceState: opts?.replaceState ?? false, noScroll: opts?.noScroll ?? true }),
-			getSearchParams: () => $page.url.searchParams,
+			navigate: (url, opts) => goto(url || '/', { replace: opts?.replaceState ?? false, reset: !(opts?.noScroll ?? true) }),
+			getSearchParams: () => page.url.searchParams,
 		},
 	});
 

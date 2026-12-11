@@ -1,10 +1,10 @@
 <script lang="ts">
-	import { page } from '$app/stores';
+	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { fetchMemory, archiveMemory, unarchiveMemory, type MemoryDetail } from '$lib/api';
-	import { renderMarkdown } from '$lib/markdown';
-	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import * as Tooltip from '$lib/components/ui/tooltip';
+	import { fetchMemory, archiveMemory, unarchiveMemory, type MemoryDetail } from '#lib/api.ts';
+	import { renderMarkdown } from '#lib/markdown.ts';
+	import ConfirmDialog from '#lib/components/ConfirmDialog.svelte';
+	import * as Tooltip from '#lib/components/ui/tooltip/index.ts';
 	import CopyIcon from '@lucide/svelte/icons/copy';
 	import CheckIcon from '@lucide/svelte/icons/check';
 	import 'highlight.js/styles/github-dark.css';
@@ -81,7 +81,7 @@
 	}
 
 	$effect(() => {
-		const id = $page.params.id as string;
+		const id = page.params.id as string;
 		loadMemory(id);
 	});
 </script>

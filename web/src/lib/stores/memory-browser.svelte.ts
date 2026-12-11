@@ -1,4 +1,4 @@
-import { authFetch, fetchDiscover, fetchSearch, type Memory, type ListResult, type DiscoverResult } from '$lib/api';
+import { authFetch, fetchDiscover, fetchSearch, type Memory, type ListResult, type DiscoverResult } from '#lib/api.ts';
 
 export type FilterKind = 'project' | 'type' | 'tag';
 
@@ -12,7 +12,7 @@ export interface FilterState {
 
 export interface RouterAdapter {
 	navigate(url: string, options?: { replaceState?: boolean; noScroll?: boolean }): void;
-	getSearchParams(): URLSearchParams;
+	getSearchParams(): Omit<URLSearchParams, 'set' | 'append' | 'delete' | 'sort'>;
 }
 
 export interface MemoryBrowserOptions {

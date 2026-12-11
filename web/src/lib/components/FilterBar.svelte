@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { FilterKind } from '$lib/stores/memory-browser.svelte';
+	import type { FilterKind } from '#lib/stores/memory-browser.svelte.ts';
 
 	interface FilterBarProps {
 		filters: { projects: string[]; types: string[]; tags: string[] };
