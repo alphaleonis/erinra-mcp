@@ -184,6 +184,8 @@ Erinra reads configuration from `~/.erinra/config.toml`. All settings have sensi
 
 **Precedence**: CLI args > environment variables > config file > defaults.
 
+An `ERINRA_*` variable whose value does not parse as its setting's type (e.g. `ERINRA_WEB_PORT=abc`, or `ERINRA_SYNC_ENABLED=1` instead of `true`) stops erinra with an error that names the variable.
+
 ### Embedding
 
 ```toml

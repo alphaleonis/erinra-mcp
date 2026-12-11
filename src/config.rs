@@ -254,9 +254,24 @@ impl Config {
     ///
     /// Precedence: CLI args > env vars > config file > defaults.
     /// Pass `None` for `cli` when CLI overrides are not applicable (e.g. non-serve commands).
+    ///
+    /// # Errors
+    /// Fails when the file cannot be read or parsed, an `ERINRA_*` value does not parse, or a
+    /// value is out of range.
     pub fn load(data_dir: &Path, cli: Option<&CliOverrides>) -> Result<Self> {
+        Self::load_from(data_dir, |key| std::env::var(key).ok(), cli)
+    }
+
+    /// Loads like [`Config::load`], reading environment variables through `get_var`.
+    ///
+    /// Each layer overwrites the one before it: defaults, the file, env vars, then CLI args.
+    fn load_from(
+        data_dir: &Path,
+        get_var: impl Fn(&str) -> Option<String>,
+        cli: Option<&CliOverrides>,
+    ) -> Result<Self> {
         let mut config = Self::load_file(data_dir)?;
-        config.apply_env_overrides();
+        config.apply_env_overrides(get_var)?;
         if let Some(cli) = cli {
             config.apply_cli_overrides(cli);
         }
@@ -389,185 +404,237 @@ impl Config {
     }
 
     /// Validate that config values are in sane ranges.
+    ///
+    /// Each section's `validate` destructures every field of its section, so a new field does not
+    /// compile until that function names it.
     fn validate(&self) -> Result<()> {
+        let Config {
+            embedding,
+            reranker,
+            store,
+            search,
+            database,
+            logging,
+            sync,
+            web,
+        } = self;
+        embedding.validate()?;
+        reranker.validate()?;
+        store.validate()?;
+        search.validate()?;
+        database.validate()?;
+        logging.validate()?;
+        sync.validate()?;
+        web.validate()
+    }
+
+    /// Apply the `ERINRA_*` overrides in [`ENV_OVERRIDES`], reading each variable through `get_var`.
+    ///
+    /// # Errors
+    /// Fails on the first variable whose value does not parse as its field's type.
+    fn apply_env_overrides(&mut self, get_var: impl Fn(&str) -> Option<String>) -> Result<()> {
+        for env in ENV_OVERRIDES {
+            if let Some(raw) = get_var(env.key) {
+                (env.apply)(self, &raw).map_err(|e| {
+                    anyhow::anyhow!("invalid {}={raw:?} (overrides {}): {e}", env.key, env.field)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// ── Validation ──────────────────────────────────────────────────────────
+
+impl EmbeddingConfig {
+    fn validate(&self) -> Result<()> {
+        let Self { model: _ } = self;
+        Ok(())
+    }
+}
+
+impl RerankerConfig {
+    fn validate(&self) -> Result<()> {
+        // A negative threshold is valid: reranker scores can be negative.
+        let Self {
+            enabled: _,
+            model: _,
+            threshold: _,
+        } = self;
+        Ok(())
+    }
+}
+
+impl StoreConfig {
+    fn validate(&self) -> Result<()> {
+        let Self {
+            similar_limit,
+            similar_threshold,
+            content_max_length,
+            max_content_size,
+        } = self;
+        anyhow::ensure!(*similar_limit > 0, "store.similar_limit must be > 0");
         anyhow::ensure!(
-            self.store.content_max_length > 0,
+            (0.0..=1.0).contains(similar_threshold),
+            "store.similar_threshold must be in 0.0..=1.0, got {similar_threshold}"
+        );
+        anyhow::ensure!(
+            *content_max_length > 0,
             "store.content_max_length must be > 0"
         );
-        anyhow::ensure!(
-            self.store.max_content_size > 0,
-            "store.max_content_size must be > 0"
-        );
-        anyhow::ensure!(
-            self.database.busy_timeout > 0,
-            "database.busy_timeout must be > 0"
-        );
-        anyhow::ensure!(
-            (0.0..=1.0).contains(&self.store.similar_threshold),
-            "store.similar_threshold must be in 0.0..=1.0, got {}",
-            self.store.similar_threshold
-        );
-        anyhow::ensure!(
-            self.store.similar_limit > 0,
-            "store.similar_limit must be > 0"
-        );
-        anyhow::ensure!(self.search.rrf_k > 0, "search.rrf_k must be > 0");
-        anyhow::ensure!(
-            !self.logging.log_level.is_empty(),
-            "logging.log_level must not be empty"
-        );
+        anyhow::ensure!(*max_content_size > 0, "store.max_content_size must be > 0");
+        Ok(())
+    }
+}
+
+impl SearchConfig {
+    fn validate(&self) -> Result<()> {
+        let Self { rrf_k } = self;
+        anyhow::ensure!(*rrf_k > 0, "search.rrf_k must be > 0");
+        Ok(())
+    }
+}
+
+impl DatabaseConfig {
+    fn validate(&self) -> Result<()> {
+        let Self { busy_timeout } = self;
+        anyhow::ensure!(*busy_timeout > 0, "database.busy_timeout must be > 0");
+        Ok(())
+    }
+}
+
+impl LoggingConfig {
+    fn validate(&self) -> Result<()> {
+        let Self {
+            log_level,
+            log_file,
+        } = self;
+        anyhow::ensure!(!log_level.is_empty(), "logging.log_level must not be empty");
         // Verify the filter parses correctly; the actual filter is built in init_tracing().
-        tracing_subscriber::EnvFilter::try_new(&self.logging.log_level).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid logging.log_level '{}': {e}",
-                self.logging.log_level
-            )
-        })?;
-        if let Some(ref p) = self.logging.log_file {
+        tracing_subscriber::EnvFilter::try_new(log_level)
+            .map_err(|e| anyhow::anyhow!("invalid logging.log_level '{log_level}': {e}"))?;
+        if let Some(p) = log_file {
             anyhow::ensure!(
                 p.is_absolute(),
                 "logging.log_file must be an absolute path (set via config or ERINRA_LOG_FILE), got: {}",
                 p.display()
             );
         }
-        anyhow::ensure!(
-            self.sync.export_interval > 0,
-            "sync.export_interval must be > 0"
-        );
-        anyhow::ensure!(
-            self.sync.tombstone_retention_days > 0,
-            "sync.tombstone_retention_days must be > 0"
-        );
-        anyhow::ensure!(
-            self.sync.sync_dir.is_absolute(),
-            "sync.sync_dir must be an absolute path, got: {}",
-            self.sync.sync_dir.display()
-        );
-        anyhow::ensure!(
-            !self.sync.filename.is_empty(),
-            "sync.filename must not be empty"
-        );
-        anyhow::ensure!(self.web.port > 0, "web.port must be > 0");
-        anyhow::ensure!(!self.web.bind.is_empty(), "web.bind must not be empty");
         Ok(())
     }
+}
 
-    /// Apply `ERINRA_*` environment variable overrides.
-    fn apply_env_overrides(&mut self) {
-        self.apply_overrides_from(|key| std::env::var(key).ok());
+impl SyncConfig {
+    fn validate(&self) -> Result<()> {
+        let Self {
+            enabled: _,
+            sync_dir,
+            filename,
+            format: _,
+            export_interval,
+            poll_interval: _,
+            restore_on_start: _,
+            export_on_exit: _,
+            tombstone_retention_days,
+        } = self;
+        anyhow::ensure!(
+            sync_dir.is_absolute(),
+            "sync.sync_dir must be an absolute path, got: {}",
+            sync_dir.display()
+        );
+        anyhow::ensure!(!filename.is_empty(), "sync.filename must not be empty");
+        anyhow::ensure!(*export_interval > 0, "sync.export_interval must be > 0");
+        anyhow::ensure!(
+            *tombstone_retention_days > 0,
+            "sync.tombstone_retention_days must be > 0"
+        );
+        Ok(())
     }
+}
 
-    /// Apply overrides from an arbitrary variable source.
-    ///
-    /// Production calls this with `std::env::var`; tests inject a closure
-    /// to avoid mutating process-global environment state.
-    fn apply_overrides_from(&mut self, get_var: impl Fn(&str) -> Option<String>) {
-        if let Some(v) = get_var("ERINRA_EMBEDDING_MODEL") {
-            self.embedding.model = v;
-        }
-        if let Some(v) = get_var("ERINRA_LOG_LEVEL") {
-            self.logging.log_level = v;
-        }
-        if let Some(v) = get_var("ERINRA_LOG_FILE") {
-            self.logging.log_file = Some(PathBuf::from(v));
-        }
-        Self::parse_override(
-            &get_var,
-            "ERINRA_STORE_SIMILAR_LIMIT",
-            &mut self.store.similar_limit,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_STORE_SIMILAR_THRESHOLD",
-            &mut self.store.similar_threshold,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_STORE_CONTENT_MAX_LENGTH",
-            &mut self.store.content_max_length,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_STORE_MAX_CONTENT_SIZE",
-            &mut self.store.max_content_size,
-        );
-        Self::parse_override(&get_var, "ERINRA_SEARCH_RRF_K", &mut self.search.rrf_k);
-        Self::parse_override(
-            &get_var,
-            "ERINRA_DATABASE_BUSY_TIMEOUT",
-            &mut self.database.busy_timeout,
-        );
-        // Sync overrides.
-        Self::parse_override(&get_var, "ERINRA_SYNC_ENABLED", &mut self.sync.enabled);
-        if let Some(v) = get_var("ERINRA_SYNC_DIR") {
-            self.sync.sync_dir = PathBuf::from(v);
-        }
-        if let Some(v) = get_var("ERINRA_SYNC_FILENAME") {
-            self.sync.filename = v;
-        }
-        Self::parse_override(&get_var, "ERINRA_SYNC_FORMAT", &mut self.sync.format);
-        Self::parse_override(
-            &get_var,
-            "ERINRA_SYNC_EXPORT_INTERVAL",
-            &mut self.sync.export_interval,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_SYNC_POLL_INTERVAL",
-            &mut self.sync.poll_interval,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_SYNC_RESTORE_ON_START",
-            &mut self.sync.restore_on_start,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_SYNC_EXPORT_ON_EXIT",
-            &mut self.sync.export_on_exit,
-        );
-        Self::parse_override(
-            &get_var,
-            "ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS",
-            &mut self.sync.tombstone_retention_days,
-        );
-        // Reranker overrides.
-        Self::parse_override(
-            &get_var,
-            "ERINRA_RERANKER_ENABLED",
-            &mut self.reranker.enabled,
-        );
-        if let Some(v) = get_var("ERINRA_RERANKER_MODEL") {
-            self.reranker.model = v;
-        }
-        Self::parse_override(
-            &get_var,
-            "ERINRA_RERANKER_THRESHOLD",
-            &mut self.reranker.threshold,
-        );
-        // Web overrides.
-        Self::parse_override(&get_var, "ERINRA_WEB_PORT", &mut self.web.port);
-        if let Some(v) = get_var("ERINRA_WEB_BIND") {
-            self.web.bind = v;
-        }
+impl WebConfig {
+    fn validate(&self) -> Result<()> {
+        let Self { port, bind } = self;
+        anyhow::ensure!(*port > 0, "web.port must be > 0");
+        anyhow::ensure!(!bind.is_empty(), "web.bind must not be empty");
+        Ok(())
     }
+}
 
-    /// Parse a numeric env override, warning on unparseable values.
-    fn parse_override<T: std::str::FromStr>(
-        get_var: &impl Fn(&str) -> Option<String>,
-        key: &str,
-        target: &mut T,
-    ) where
-        T::Err: std::fmt::Display,
-    {
-        if let Some(v) = get_var(key) {
-            match v.parse() {
-                Ok(n) => *target = n,
-                Err(e) => {
-                    tracing::warn!(var = key, value = %v, error = %e, "ignoring unparseable env override")
-                }
+// ── Environment overrides ───────────────────────────────────────────────
+
+/// An `ERINRA_*` environment variable that overrides one config field.
+struct EnvOverride {
+    key: &'static str,
+    /// The field's key in `config.toml`, such as `store.similar_limit`.
+    field: &'static str,
+    /// Parses the raw value into the field, or returns the parse error.
+    apply: fn(&mut Config, &str) -> std::result::Result<(), String>,
+}
+
+/// Builds an [`EnvOverride`] that parses its value with [`FromEnv`] into `section.field`.
+macro_rules! env_override {
+    ($key:literal => $section:ident . $field:ident) => {
+        EnvOverride {
+            key: $key,
+            field: concat!(stringify!($section), ".", stringify!($field)),
+            apply: |config: &mut Config, raw: &str| {
+                config.$section.$field = FromEnv::from_env(raw)?;
+                Ok(())
+            },
+        }
+    };
+}
+
+/// Every environment variable that overrides a config field.
+///
+/// The `readme_env_tables_match_registry` test keeps README.md's tables in step with this list.
+static ENV_OVERRIDES: &[EnvOverride] = &[
+    env_override!("ERINRA_EMBEDDING_MODEL" => embedding.model),
+    env_override!("ERINRA_RERANKER_ENABLED" => reranker.enabled),
+    env_override!("ERINRA_RERANKER_MODEL" => reranker.model),
+    env_override!("ERINRA_RERANKER_THRESHOLD" => reranker.threshold),
+    env_override!("ERINRA_STORE_SIMILAR_LIMIT" => store.similar_limit),
+    env_override!("ERINRA_STORE_SIMILAR_THRESHOLD" => store.similar_threshold),
+    env_override!("ERINRA_STORE_CONTENT_MAX_LENGTH" => store.content_max_length),
+    env_override!("ERINRA_STORE_MAX_CONTENT_SIZE" => store.max_content_size),
+    env_override!("ERINRA_SEARCH_RRF_K" => search.rrf_k),
+    env_override!("ERINRA_DATABASE_BUSY_TIMEOUT" => database.busy_timeout),
+    env_override!("ERINRA_LOG_LEVEL" => logging.log_level),
+    env_override!("ERINRA_LOG_FILE" => logging.log_file),
+    env_override!("ERINRA_WEB_PORT" => web.port),
+    env_override!("ERINRA_WEB_BIND" => web.bind),
+    env_override!("ERINRA_SYNC_ENABLED" => sync.enabled),
+    env_override!("ERINRA_SYNC_DIR" => sync.sync_dir),
+    env_override!("ERINRA_SYNC_FILENAME" => sync.filename),
+    env_override!("ERINRA_SYNC_FORMAT" => sync.format),
+    env_override!("ERINRA_SYNC_EXPORT_INTERVAL" => sync.export_interval),
+    env_override!("ERINRA_SYNC_POLL_INTERVAL" => sync.poll_interval),
+    env_override!("ERINRA_SYNC_RESTORE_ON_START" => sync.restore_on_start),
+    env_override!("ERINRA_SYNC_EXPORT_ON_EXIT" => sync.export_on_exit),
+    env_override!("ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS" => sync.tombstone_retention_days),
+];
+
+/// Parses an environment variable's raw value into a config field's type.
+trait FromEnv: Sized {
+    fn from_env(raw: &str) -> std::result::Result<Self, String>;
+}
+
+macro_rules! from_env_via_from_str {
+    ($($t:ty),*) => {$(
+        impl FromEnv for $t {
+            fn from_env(raw: &str) -> std::result::Result<Self, String> {
+                raw.parse().map_err(|e| format!("{e}"))
             }
         }
+    )*};
+}
+
+from_env_via_from_str!(String, PathBuf, bool, u16, u32, u64, usize, f64, SyncFormat);
+
+impl FromEnv for Option<PathBuf> {
+    fn from_env(raw: &str) -> std::result::Result<Self, String> {
+        Ok(Some(PathBuf::from(raw)))
     }
 }
 
@@ -763,13 +830,15 @@ tombstone_retention_days = 30
         assert_eq!(config.store.similar_limit, 5);
 
         // Apply overrides via injectable seam — no unsafe env mutation.
-        config.apply_overrides_from(|key| match key {
-            "ERINRA_STORE_SIMILAR_LIMIT" => Some("10".into()),
-            "ERINRA_EMBEDDING_MODEL" => Some("TestModel".into()),
-            "ERINRA_LOG_LEVEL" => Some("debug".into()),
-            "ERINRA_LOG_FILE" => Some("/tmp/test.log".into()),
-            _ => None,
-        });
+        config
+            .apply_env_overrides(|key| match key {
+                "ERINRA_STORE_SIMILAR_LIMIT" => Some("10".into()),
+                "ERINRA_EMBEDDING_MODEL" => Some("TestModel".into()),
+                "ERINRA_LOG_LEVEL" => Some("debug".into()),
+                "ERINRA_LOG_FILE" => Some("/tmp/test.log".into()),
+                _ => None,
+            })
+            .unwrap();
 
         assert_eq!(config.store.similar_limit, 10);
         assert_eq!(config.embedding.model, "TestModel");
@@ -911,17 +980,19 @@ tombstone_retention_days = 30
     #[test]
     fn sync_env_overrides() {
         let mut config = Config::default();
-        config.apply_overrides_from(|key| match key {
-            "ERINRA_SYNC_DIR" => Some("/override/sync".into()),
-            "ERINRA_SYNC_FILENAME" => Some("custom-host".into()),
-            "ERINRA_SYNC_FORMAT" => Some("json".into()),
-            "ERINRA_SYNC_EXPORT_INTERVAL" => Some("120".into()),
-            "ERINRA_SYNC_POLL_INTERVAL" => Some("60".into()),
-            "ERINRA_SYNC_RESTORE_ON_START" => Some("true".into()),
-            "ERINRA_SYNC_EXPORT_ON_EXIT" => Some("true".into()),
-            "ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS" => Some("45".into()),
-            _ => None,
-        });
+        config
+            .apply_env_overrides(|key| match key {
+                "ERINRA_SYNC_DIR" => Some("/override/sync".into()),
+                "ERINRA_SYNC_FILENAME" => Some("custom-host".into()),
+                "ERINRA_SYNC_FORMAT" => Some("json".into()),
+                "ERINRA_SYNC_EXPORT_INTERVAL" => Some("120".into()),
+                "ERINRA_SYNC_POLL_INTERVAL" => Some("60".into()),
+                "ERINRA_SYNC_RESTORE_ON_START" => Some("true".into()),
+                "ERINRA_SYNC_EXPORT_ON_EXIT" => Some("true".into()),
+                "ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS" => Some("45".into()),
+                _ => None,
+            })
+            .unwrap();
 
         assert_eq!(config.sync.sync_dir, Path::new("/override/sync"));
         assert_eq!(config.sync.filename, "custom-host");
@@ -1032,10 +1103,12 @@ tombstone_retention_days = 30
         let dir = tempfile::tempdir().unwrap();
         // No config file, use defaults.
         let mut config = Config::load_file(dir.path()).unwrap();
-        config.apply_overrides_from(|key| match key {
-            "ERINRA_SYNC_DIR" => Some("~/.erinra/custom".into()),
-            _ => None,
-        });
+        config
+            .apply_env_overrides(|key| match key {
+                "ERINRA_SYNC_DIR" => Some("~/.erinra/custom".into()),
+                _ => None,
+            })
+            .unwrap();
         config.normalize();
         config.validate().unwrap();
 
@@ -1168,13 +1241,15 @@ tombstone_retention_days = 30
         let mut config = Config::default();
 
         // Simulate env var overrides setting values.
-        config.apply_overrides_from(|key| match key {
-            "ERINRA_LOG_LEVEL" => Some("warn".into()),
-            "ERINRA_EMBEDDING_MODEL" => Some("EnvModel".into()),
-            "ERINRA_DATABASE_BUSY_TIMEOUT" => Some("3000".into()),
-            "ERINRA_LOG_FILE" => Some("/tmp/env.log".into()),
-            _ => None,
-        });
+        config
+            .apply_env_overrides(|key| match key {
+                "ERINRA_LOG_LEVEL" => Some("warn".into()),
+                "ERINRA_EMBEDDING_MODEL" => Some("EnvModel".into()),
+                "ERINRA_DATABASE_BUSY_TIMEOUT" => Some("3000".into()),
+                "ERINRA_LOG_FILE" => Some("/tmp/env.log".into()),
+                _ => None,
+            })
+            .unwrap();
 
         assert_eq!(config.logging.log_level, "warn");
         assert_eq!(config.embedding.model, "EnvModel");
@@ -1237,12 +1312,14 @@ tombstone_retention_days = 30
     #[test]
     fn reranker_env_overrides() {
         let mut config = Config::default();
-        config.apply_overrides_from(|key| match key {
-            "ERINRA_RERANKER_ENABLED" => Some("true".into()),
-            "ERINRA_RERANKER_MODEL" => Some("BGERerankerBase".into()),
-            "ERINRA_RERANKER_THRESHOLD" => Some("-0.5".into()),
-            _ => None,
-        });
+        config
+            .apply_env_overrides(|key| match key {
+                "ERINRA_RERANKER_ENABLED" => Some("true".into()),
+                "ERINRA_RERANKER_MODEL" => Some("BGERerankerBase".into()),
+                "ERINRA_RERANKER_THRESHOLD" => Some("-0.5".into()),
+                _ => None,
+            })
+            .unwrap();
 
         assert!(config.reranker.enabled);
         assert_eq!(config.reranker.model, "BGERerankerBase");
@@ -1301,5 +1378,88 @@ threshold = 0.1
             "specifying reranker_model should imply enabled"
         );
         assert_eq!(config.reranker.model, "BGERerankerBase");
+    }
+
+    /// Each field is set by a different set of layers, so every precedence pair is visible.
+    #[test]
+    fn load_applies_cli_over_env_over_file_over_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[store]\nsimilar_limit = 5\n\n[logging]\nlog_level = \"warn\"\n\n[database]\nbusy_timeout = 1000\n",
+        )
+        .unwrap();
+        let cli = CliOverrides {
+            busy_timeout: Some(3000),
+            ..Default::default()
+        };
+
+        let config = Config::load_from(
+            dir.path(),
+            |key| match key {
+                "ERINRA_LOG_LEVEL" => Some("debug".into()),
+                "ERINRA_DATABASE_BUSY_TIMEOUT" => Some("2000".into()),
+                _ => None,
+            },
+            Some(&cli),
+        )
+        .unwrap();
+
+        assert_eq!(config.search.rrf_k, 60, "default");
+        assert_eq!(config.store.similar_limit, 5, "file over default");
+        assert_eq!(config.logging.log_level, "debug", "env over file");
+        assert_eq!(config.database.busy_timeout, 3000, "CLI over env");
+    }
+
+    #[test]
+    fn load_fails_on_unparseable_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        for (key, raw) in [
+            ("ERINRA_WEB_PORT", "abc"),
+            ("ERINRA_SYNC_ENABLED", "1"),
+            ("ERINRA_SYNC_FORMAT", "xml"),
+            ("ERINRA_STORE_SIMILAR_THRESHOLD", "high"),
+        ] {
+            let err = Config::load_from(dir.path(), |k| (k == key).then(|| raw.into()), None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(key) && err.contains(raw),
+                "error should name {key} and its value, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_override_keys_are_unique() {
+        let mut keys: Vec<_> = ENV_OVERRIDES.iter().map(|e| e.key).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), ENV_OVERRIDES.len());
+    }
+
+    #[test]
+    fn readme_env_tables_match_registry() {
+        let readme = include_str!("../README.md");
+        let documented: std::collections::BTreeSet<(String, String)> = readme
+            .lines()
+            .filter_map(|line| {
+                let cells: Vec<_> = line
+                    .split('|')
+                    .map(|c| c.trim().trim_matches('`'))
+                    .collect();
+                match cells.as_slice() {
+                    ["", key, field, ""] if key.starts_with("ERINRA_") => {
+                        Some((key.to_string(), field.to_string()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let registered: std::collections::BTreeSet<(String, String)> = ENV_OVERRIDES
+            .iter()
+            .map(|e| (e.key.to_string(), e.field.to_string()))
+            .collect();
+        assert_eq!(documented, registered);
     }
 }
