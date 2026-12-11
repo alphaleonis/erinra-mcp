@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Changed
+- Dependency updates: rusqlite 0.44 (bundled SQLite 3.55), notify 9, sysinfo 0.40, rmcp 3.13, fastembed 7.8, plus compatible updates across the Rust and dashboard dependency trees. Search results can differ slightly from v0.3.0 for the same query; `erinra reembed` recomputes stored embeddings with the new runtime.
+- The dashboard is built with Node 26.
+
 ## v0.3.0 - 2026-10-04
 
 ### Fixed

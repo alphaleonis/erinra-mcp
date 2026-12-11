@@ -337,12 +337,12 @@ impl PidProbe for SysinfoProbe {
 }
 
 /// Check if a process with the given PID is currently alive.
-/// Cross-platform via sysinfo.
+/// Cross-platform via sysinfo. Returns false when the process list cannot be read.
 pub fn is_pid_alive(pid: u32) -> bool {
-    let s = sysinfo::System::new_with_specifics(
+    sysinfo::System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
-    );
-    s.process(sysinfo::Pid::from_u32(pid)).is_some()
+    )
+    .is_ok_and(|s| s.process(sysinfo::Pid::from_u32(pid)).is_some())
 }
 
 // ---------------------------------------------------------------------------

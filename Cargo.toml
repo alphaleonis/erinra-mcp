@@ -13,7 +13,7 @@ rmcp = { version = "3.5", features = ["server", "transport-io", "macros", "trans
 schemars = "1"
 
 # SQLite + vector search
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 sqlite-vec = "=0.1.9"
 
 # Embeddings
@@ -37,7 +37,7 @@ dirs = "7"
 flate2 = "1"
 gethostname = "1"
 whoami = "2"
-notify = "8"
+notify = "9"
 
 # Web dashboard
 axum = "0.8"
@@ -55,7 +55,7 @@ rand = "0.10"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 
 # Process inspection
-sysinfo = { version = "0.39", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Error handling
 anyhow = "1"

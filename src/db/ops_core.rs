@@ -674,7 +674,7 @@ impl Database {
         );
 
         if let Err(rusqlite::Error::SqliteFailure(err, _)) = &insert_result
-            && err.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            && err.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
         {
             return Err(DbError::DuplicateLink {
                 source_id: source_id.to_string(),

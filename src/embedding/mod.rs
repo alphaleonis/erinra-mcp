@@ -167,7 +167,7 @@ pub fn parse_reranker_model_name(name: &str) -> Result<fastembed::RerankerModel>
         "JINARerankerV1TurboEn" => Ok(fastembed::RerankerModel::JINARerankerV1TurboEn),
         "BGERerankerBase" => Ok(fastembed::RerankerModel::BGERerankerBase),
         "JINARerankerV2BaseMultiligual" => {
-            Ok(fastembed::RerankerModel::JINARerankerV2BaseMultiligual)
+            Ok(fastembed::RerankerModel::JINARerankerV2BaseMultilingual)
         }
         "BGERerankerV2M3" => Ok(fastembed::RerankerModel::BGERerankerV2M3),
         _ => {
