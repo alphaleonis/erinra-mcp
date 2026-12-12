@@ -76,6 +76,7 @@ erinra dash
 | **context** | Batched session-start search: run multiple queries in one call with a content budget. |
 | **update** | Modify content or metadata. Re-embeds automatically on content change. |
 | **archive** | Soft-delete a memory. Excluded from search/list by default. |
+| **unarchive** | Restore a memory archived by `archive`, `merge` or a `supersedes` link. Leaves links in place. |
 | **merge** | Combine multiple memories into one. Archives sources with `supersedes` links. |
 | **link** | Create a directed relationship between memories. A `supersedes` link also archives the target memory. |
 | **unlink** | Remove a relationship. |
@@ -373,7 +374,7 @@ erinra/
     main.rs         # CLI entry point (clap): serve, export, import, sync, reembed, status, dash, models
     config.rs       # TOML config with env var overrides and validation
     relay.rs        # Stdio-to-HTTP relay for shared daemon mode
-    mcp/            # MCP server, stdio JSON-RPC, tool handlers (11 tools)
+    mcp/            # MCP server, stdio JSON-RPC, tool handlers (12 tools)
     db/             # SQLite schema, queries, migrations, hybrid search + RRF merge
     embedding/      # fastembed wrapper, embedding + reranker model management
     sync/           # JSONL export/import, background sync (filesystem watching + polling)

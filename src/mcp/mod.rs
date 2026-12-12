@@ -190,6 +190,9 @@ pub(crate) fn internal_error(e: anyhow::Error) -> ErrorData {
 mod tests {
     use std::sync::Mutex;
 
+    use rmcp::handler::server::wrapper::Parameters;
+    use serde_json::json;
+
     use super::types::*;
     use super::*;
     use crate::db::DbConfig;
@@ -217,6 +220,41 @@ mod tests {
             ContentBlock::Text(t) => &t.text,
             _ => panic!("expected text content"),
         }
+    }
+
+    fn input<T: serde::de::DeserializeOwned>(args: serde_json::Value) -> Parameters<T> {
+        Parameters(serde_json::from_value(args).unwrap())
+    }
+
+    fn success_json(result: CallToolResult) -> serde_json::Value {
+        let text = extract_text(&result);
+        assert_ne!(result.is_error, Some(true), "tool error: {text}");
+        serde_json::from_str(text).unwrap()
+    }
+
+    async fn store_memory(server: &ErinraServer, content: &str) -> String {
+        let result = server
+            .tool_store(input(json!({ "content": content })))
+            .await
+            .unwrap();
+        success_json(result)["id"].as_str().unwrap().to_string()
+    }
+
+    /// Returns whether default search and default list each return the memory.
+    async fn default_visibility(server: &ErinraServer, id: &str, query: &str) -> (bool, bool) {
+        let contains = |memories: &serde_json::Value| {
+            let memories = memories.as_array().unwrap();
+            memories.iter().any(|m| m["id"] == id)
+        };
+        let hits = server
+            .tool_search(input(json!({ "query": query })))
+            .await
+            .unwrap();
+        let listed = server.tool_list(input(json!({}))).await.unwrap();
+        (
+            contains(&success_json(hits)),
+            contains(&success_json(listed)["memories"]),
+        )
     }
 
     #[test]
@@ -400,6 +438,106 @@ mod tests {
             text.contains("too many queries"),
             "error should mention too many queries, got: {text}"
         );
+    }
+
+    #[tokio::test]
+    async fn tool_unarchive_restores_memory_to_search_and_list() {
+        let server = test_server();
+        let content = "SQLite WAL allows concurrent readers";
+        let id = store_memory(&server, content).await;
+        let archived = server
+            .tool_archive(input(json!({ "id": id })))
+            .await
+            .unwrap();
+        success_json(archived);
+        assert_eq!(
+            default_visibility(&server, &id, content).await,
+            (false, false)
+        );
+
+        let result = server
+            .tool_unarchive(input(json!({ "id": id })))
+            .await
+            .unwrap();
+
+        let response = success_json(result);
+        assert_eq!(response["id"], id);
+        let mwl = server.service.get(std::slice::from_ref(&id)).await.unwrap();
+        assert_eq!(response["updated_at"], mwl[0].memory.updated_at);
+        assert_eq!(
+            default_visibility(&server, &id, content).await,
+            (true, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_unarchive_restores_superseded_memory_and_keeps_link() {
+        let server = test_server();
+        let content = "Deploy with the shell script";
+        let target = store_memory(&server, content).await;
+        let source = store_memory(&server, "Deploy with the release workflow").await;
+        let link = server
+            .tool_link(input(json!({
+                "source_id": source,
+                "target_id": target,
+                "relation": "supersedes"
+            })))
+            .await
+            .unwrap();
+        let link = success_json(link);
+        assert_eq!(
+            default_visibility(&server, &target, content).await,
+            (false, false)
+        );
+
+        let result = server
+            .tool_unarchive(input(json!({ "id": target })))
+            .await
+            .unwrap();
+
+        success_json(result);
+        assert_eq!(
+            default_visibility(&server, &target, content).await,
+            (true, true)
+        );
+        let fetched = server
+            .tool_get(input(json!({ "ids": [target] })))
+            .await
+            .unwrap();
+        let incoming = &success_json(fetched)[0]["links"]["incoming"];
+        assert_eq!(incoming.as_array().unwrap().len(), 1, "got: {incoming}");
+        assert_eq!(incoming[0]["id"], link["id"]);
+        assert_eq!(incoming[0]["relation"], "supersedes");
+    }
+
+    #[tokio::test]
+    async fn tool_unarchive_active_memory_returns_error() {
+        let server = test_server();
+        let id = store_memory(&server, "never archived").await;
+
+        let result = server
+            .tool_unarchive(input(json!({ "id": id })))
+            .await
+            .unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            extract_text(&result),
+            format!("memory '{id}' is not archived")
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_unarchive_unknown_id_returns_error() {
+        let server = test_server();
+
+        let result = server
+            .tool_unarchive(input(json!({ "id": "no-such-id" })))
+            .await
+            .unwrap();
+
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(extract_text(&result), "memory 'no-such-id' does not exist");
     }
 
     #[test]

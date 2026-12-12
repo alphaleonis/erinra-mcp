@@ -44,7 +44,7 @@ erinra/
     config.rs            # TOML config with env var overrides and validation
     service.rs           # MemoryService layer (coordinates db + embedding for store/update/merge/import)
     relay.rs             # Stdio-to-HTTP relay for shared daemon mode (bridges stdin/stdout to daemon's /mcp endpoint)
-    mcp/                 # MCP server, stdio JSON-RPC, tool handlers (11 tools including context)
+    mcp/                 # MCP server, stdio JSON-RPC, tool handlers (12 tools including context)
     db/                  # SQLite schema, queries, migrations, hybrid search + RRF merge (rusqlite + FTS5 + sqlite-vec)
       error.rs           # Typed database errors (thiserror)
     embedding/           # fastembed wrapper, embedding + reranker model management, async startup loading

@@ -121,12 +121,22 @@ async fn tools_list_returns_all_tools() {
     .await;
 
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11, "expected 11 tools, got {}", tools.len());
+    assert_eq!(tools.len(), 12, "expected 12 tools, got {}", tools.len());
 
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
-        "store", "update", "archive", "merge", "link", "unlink", "search", "get", "list",
-        "discover", "context",
+        "store",
+        "update",
+        "archive",
+        "unarchive",
+        "merge",
+        "link",
+        "unlink",
+        "search",
+        "get",
+        "list",
+        "discover",
+        "context",
     ] {
         assert!(
             names.contains(&expected),

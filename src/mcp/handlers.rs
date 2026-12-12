@@ -152,6 +152,22 @@ impl ErinraServer {
         json_result(&result)
     }
 
+    // ── unarchive ────────────────────────────────────────────────────────
+
+    /// Restore a memory archived by archive, merge or a supersedes link.
+    /// The memory shows up in search and list by default again.
+    /// Links are left alone; use unlink to remove one.
+    #[tool(name = "unarchive")]
+    pub(crate) async fn tool_unarchive(
+        &self,
+        params: Parameters<UnarchiveInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let result = svc_result!(self.service.unarchive(&params.0.id).await);
+        tracing::info!(tool = "unarchive", id = %result.id, "memory unarchived");
+        self.refresh_instructions();
+        json_result(&result)
+    }
+
     // ── merge ────────────────────────────────────────────────────────────
 
     /// Combine multiple memories into one. You provide the merged content.
@@ -173,7 +189,8 @@ impl ErinraServer {
 
     /// Create a directed relationship between two memories.
     /// Common relations: supersedes, related_to, caused_by, context_for.
-    /// A supersedes link also archives the target memory; unlink does not unarchive it.
+    /// A supersedes link also archives the target memory.
+    /// unlink does not restore the target; use unarchive for that.
     /// A supersedes link from an archived memory to an active one is rejected.
     #[tool(name = "link")]
     pub(crate) async fn tool_link(

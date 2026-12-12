@@ -101,6 +101,12 @@ pub(crate) struct ArchiveInput {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub(crate) struct UnarchiveInput {
+    /// UUID of the archived memory to restore.
+    pub id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub(crate) struct MergeInput {
     /// UUIDs of source memories to merge. All will be archived.
     pub source_ids: Vec<String>,
