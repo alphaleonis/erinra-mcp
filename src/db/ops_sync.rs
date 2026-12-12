@@ -297,18 +297,37 @@ impl Database {
         Ok(ImportAction::Inserted)
     }
 
-    /// Apply a tombstone: archive/unarchive/delete the entity, then record the tombstone.
-    /// Returns true if the tombstone was applied (state changed), false if skipped.
+    /// Apply a tombstone: archive, unarchive or delete the entity, and record the tombstone.
+    /// Returns whether the entity changed.
+    ///
+    /// A local tombstone for the same entity that is as new or newer wins, the same tie rule
+    /// as `reconcile_memory`. The entity is then brought in line with the local tombstone, which
+    /// repairs a state that a row or link import overwrote. The incoming tombstone is not stored.
+    ///
+    /// A memory archived after the winning `unarchived` tombstone stays archived, because a row
+    /// import can bring an archive whose own tombstone a peer has already purged.
     pub fn apply_tombstone(&self, tombstone: &Tombstone) -> DbResult<bool> {
         let entity_type_str = tombstone.entity_type.as_str();
         let entity_id = tombstone.entity_id.as_str();
-        let action_str = tombstone.action.as_str();
-        let timestamp = tombstone.timestamp.as_str();
 
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
 
-        match tombstone.entity_type {
+        let local: Option<(TombstoneAction, String)> = tx
+            .query_row(
+                "SELECT action, timestamp FROM tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+                [entity_type_str, entity_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (action, timestamp, incoming_wins) = match local {
+            Some((action, ts)) if ts.as_str() >= tombstone.timestamp.as_str() => {
+                (action, ts, false)
+            }
+            _ => (tombstone.action, tombstone.timestamp.clone(), true),
+        };
+
+        let changed = match tombstone.entity_type {
             EntityType::Memory => {
                 let archived_at: Option<Option<String>> = tx
                     .query_row(
@@ -318,65 +337,39 @@ impl Database {
                     )
                     .optional()?;
 
-                let applied = match (&tombstone.action, archived_at) {
+                match (action, archived_at) {
                     (TombstoneAction::Archived, Some(None)) => {
-                        // Active memory — archive it.
                         tx.execute(
                             "UPDATE memories SET archived_at = ?1 WHERE id = ?2",
                             rusqlite::params![timestamp, entity_id],
                         )?;
                         true
                     }
-                    (TombstoneAction::Unarchived, Some(Some(_))) => {
-                        // Archived memory — clear archived_at.
+                    (TombstoneAction::Unarchived, Some(Some(at))) if at <= timestamp => {
+                        // MAX keeps a newer edit's time, which later imports are compared against.
                         tx.execute(
-                            "UPDATE memories SET archived_at = NULL, updated_at = ?1 WHERE id = ?2",
+                            "UPDATE memories SET archived_at = NULL, \
+                             updated_at = MAX(updated_at, ?1) WHERE id = ?2",
                             rusqlite::params![timestamp, entity_id],
                         )?;
                         true
                     }
-                    _ => {
-                        // Already in desired state or doesn't exist — just record the tombstone.
-                        false
-                    }
-                };
+                    // Already in that state, archived after the winning tombstone, or not present.
+                    _ => false,
+                }
+            }
+            EntityType::Link => tx.execute("DELETE FROM links WHERE id = ?1", [entity_id])? > 0,
+        };
 
-                if !applied {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![entity_type_str, entity_id, action_str, timestamp],
-                    )?;
-                    tx.commit()?;
-                    return Ok(false);
-                }
-            }
-            EntityType::Link => {
-                let link_exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM links WHERE id = ?1)",
-                    [entity_id],
-                    |row| row.get(0),
-                )?;
-                if !link_exists {
-                    tx.execute(
-                        "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
-                         VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![entity_type_str, entity_id, action_str, timestamp],
-                    )?;
-                    tx.commit()?;
-                    return Ok(false);
-                }
-                tx.execute("DELETE FROM links WHERE id = ?1", [entity_id])?;
-            }
+        if incoming_wins {
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![entity_type_str, entity_id, action.as_str(), timestamp],
+            )?;
         }
-
-        tx.execute(
-            "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![entity_type_str, entity_id, action_str, timestamp],
-        )?;
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 }
 
@@ -504,6 +497,243 @@ mod tests {
         // Second application should return false.
         let applied2 = db.apply_tombstone(&tombstone).unwrap();
         assert!(!applied2, "already archived should return false");
+    }
+
+    const T_CREATED: &str = "2026-01-01T00:00:00.000Z";
+    const T_OLDER: &str = "2026-02-01T00:00:00.000Z";
+    const T_LOCAL: &str = "2026-03-01T00:00:00.000Z";
+    const T_NEWER: &str = "2026-04-01T00:00:00.000Z";
+    const T_NEWEST: &str = "2026-05-01T00:00:00.000Z";
+
+    fn seed_memory(db: &Database, id: &str, updated_at: &str, archived_at: Option<&str>) {
+        db.import_memory(&ImportMemoryParams {
+            id,
+            content: "pinned timestamps",
+            memory_type: None,
+            projects: &[],
+            tags: &[],
+            created_at: T_CREATED,
+            updated_at,
+            archived_at,
+            embedding: &test_embedding(&mock_embedder(), "pinned timestamps"),
+        })
+        .unwrap();
+    }
+
+    /// Record a local tombstone at `T_LOCAL`.
+    fn seed_tombstone(db: &Database, entity_type: EntityType, id: &str, action: TombstoneAction) {
+        db.conn()
+            .execute(
+                "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                [entity_type.as_str(), id, action.as_str(), T_LOCAL],
+            )
+            .unwrap();
+    }
+
+    fn tombstone_row(
+        db: &Database,
+        entity_type: EntityType,
+        id: &str,
+    ) -> (TombstoneAction, String) {
+        db.conn()
+            .query_row(
+                "SELECT action, timestamp FROM tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+                [entity_type.as_str(), id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn incoming(entity_type: EntityType, id: &str, action: TombstoneAction, ts: &str) -> Tombstone {
+        Tombstone {
+            entity_type,
+            entity_id: id.into(),
+            action,
+            timestamp: ts.into(),
+        }
+    }
+
+    /// The memory either matches the local tombstone at `T_LOCAL` or a row import has
+    /// overwritten its archive state.
+    #[test]
+    fn apply_tombstone_memory_against_local_tombstone() {
+        use TombstoneAction::{Archived, Unarchived};
+        // (local action, memory archived, incoming action, incoming timestamp,
+        //  expect applied, expect archived afterwards)
+        let cases = [
+            (Archived, true, Unarchived, T_OLDER, false, true),
+            (Archived, false, Unarchived, T_OLDER, true, true),
+            (Archived, true, Archived, T_LOCAL, false, true),
+            (Archived, false, Archived, T_LOCAL, true, true),
+            (Archived, true, Unarchived, T_LOCAL, false, true),
+            (Archived, true, Unarchived, T_NEWER, true, false),
+            (Archived, false, Unarchived, T_NEWER, false, false),
+            (Unarchived, false, Archived, T_OLDER, false, false),
+            (Unarchived, true, Archived, T_OLDER, true, false),
+            (Unarchived, false, Unarchived, T_LOCAL, false, false),
+            (Unarchived, true, Unarchived, T_LOCAL, true, false),
+            (Unarchived, false, Archived, T_LOCAL, false, false),
+            (Unarchived, false, Archived, T_NEWER, true, true),
+            (Unarchived, true, Archived, T_NEWER, false, true),
+        ];
+        for (i, &(local, archived, action, ts, want_applied, want_archived)) in
+            cases.iter().enumerate()
+        {
+            let case = format!(
+                "case {i}: local {local:?}, archived {archived}, incoming {action:?} at {ts}"
+            );
+            let db = test_db();
+            let id = format!("m{i}");
+            seed_memory(&db, &id, T_CREATED, archived.then_some(T_CREATED));
+            seed_tombstone(&db, EntityType::Memory, &id, local);
+
+            let applied = db
+                .apply_tombstone(&incoming(EntityType::Memory, &id, action, ts))
+                .unwrap();
+
+            assert_eq!(applied, want_applied, "{case}");
+            let memory = &db.get(&[&id]).unwrap()[0].memory;
+            assert_eq!(memory.archived_at.is_some(), want_archived, "{case}");
+            let want_row = if ts > T_LOCAL {
+                (action, ts)
+            } else {
+                (local, T_LOCAL)
+            };
+            assert_eq!(
+                tombstone_row(&db, EntityType::Memory, &id),
+                (want_row.0, want_row.1.to_string()),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_tombstone_unarchive_never_moves_updated_at_back() {
+        use TombstoneAction::{Archived, Unarchived};
+        // (incoming action, incoming timestamp, updated_at before, expected updated_at)
+        let cases = [
+            // The local `unarchived` tombstone at `T_LOCAL` wins.
+            (Archived, T_OLDER, T_OLDER, T_LOCAL),
+            (Archived, T_OLDER, T_LOCAL, T_LOCAL),
+            (Archived, T_OLDER, T_NEWER, T_NEWER),
+            // The incoming `unarchived` tombstone at `T_NEWER` wins.
+            (Unarchived, T_NEWER, T_LOCAL, T_NEWER),
+            (Unarchived, T_NEWER, T_NEWER, T_NEWER),
+            (Unarchived, T_NEWER, T_NEWEST, T_NEWEST),
+        ];
+        for (action, ts, updated_at, want_updated_at) in cases {
+            let case = format!("incoming {action:?} at {ts}, updated_at {updated_at}");
+            let db = test_db();
+            seed_memory(&db, "m1", updated_at, Some(T_CREATED));
+            seed_tombstone(&db, EntityType::Memory, "m1", Unarchived);
+
+            let applied = db
+                .apply_tombstone(&incoming(EntityType::Memory, "m1", action, ts))
+                .unwrap();
+
+            assert!(applied, "{case}");
+            let memory = &db.get(&["m1"]).unwrap()[0].memory;
+            assert!(memory.archived_at.is_none(), "{case}");
+            assert_eq!(memory.updated_at, want_updated_at, "{case}");
+        }
+    }
+
+    /// The memory's `archived_at` can be newer than every tombstone this machine has, because a
+    /// peer with a shorter retention stops exporting a tombstone before the archived row.
+    #[test]
+    fn apply_tombstone_unarchive_against_archived_at() {
+        use TombstoneAction::{Archived, Unarchived};
+        // (incoming action, incoming timestamp, archived_at, expect unarchived)
+        let cases = [
+            (Archived, T_OLDER, T_OLDER, true),
+            (Archived, T_OLDER, T_LOCAL, true),
+            (Archived, T_OLDER, T_NEWER, false),
+            (Unarchived, T_LOCAL, T_NEWER, false),
+            (Unarchived, T_NEWER, T_LOCAL, true),
+            (Unarchived, T_NEWER, T_NEWER, true),
+            (Unarchived, T_NEWER, T_NEWEST, false),
+        ];
+        for (action, ts, archived_at, want_unarchived) in cases {
+            let case = format!("incoming {action:?} at {ts}, archived_at {archived_at}");
+            let db = test_db();
+            seed_memory(&db, "m1", T_CREATED, Some(archived_at));
+            seed_tombstone(&db, EntityType::Memory, "m1", Unarchived);
+
+            let applied = db
+                .apply_tombstone(&incoming(EntityType::Memory, "m1", action, ts))
+                .unwrap();
+
+            assert_eq!(applied, want_unarchived, "{case}");
+            let memory = &db.get(&["m1"]).unwrap()[0].memory;
+            let want_archived_at = (!want_unarchived).then_some(archived_at);
+            assert_eq!(memory.archived_at.as_deref(), want_archived_at, "{case}");
+            let want_ts = if ts > T_LOCAL { ts } else { T_LOCAL };
+            assert_eq!(
+                tombstone_row(&db, EntityType::Memory, "m1"),
+                (Unarchived, want_ts.to_string()),
+                "{case}"
+            );
+        }
+    }
+
+    /// The link is either gone, as its local `deleted` tombstone at `T_LOCAL` says, or a
+    /// stale link import has restored it.
+    #[test]
+    fn apply_tombstone_link_against_local_tombstone() {
+        let emb = mock_embedder();
+        // (link present, incoming timestamp, expect applied)
+        let cases = [
+            (false, T_OLDER, false),
+            (true, T_OLDER, true),
+            (false, T_LOCAL, false),
+            (true, T_LOCAL, true),
+            (false, T_NEWER, false),
+            (true, T_NEWER, true),
+        ];
+        for (i, &(present, ts, want_applied)) in cases.iter().enumerate() {
+            let case = format!("case {i}: link present {present}, incoming at {ts}");
+            let db = test_db();
+            let mut ids = Vec::new();
+            for content in ["link source", "link target"] {
+                ids.push(
+                    db.store(&StoreParams {
+                        content,
+                        memory_type: None,
+                        projects: &[],
+                        tags: &[],
+                        links: &[],
+                        embedding: &test_embedding(&emb, content),
+                    })
+                    .unwrap(),
+                );
+            }
+            let link = db.link(&ids[0], &ids[1], "related_to").unwrap();
+            if !present {
+                db.conn()
+                    .execute("DELETE FROM links WHERE id = ?1", [&link.id])
+                    .unwrap();
+            }
+            seed_tombstone(&db, EntityType::Link, &link.id, TombstoneAction::Deleted);
+
+            let applied = db
+                .apply_tombstone(&incoming(
+                    EntityType::Link,
+                    &link.id,
+                    TombstoneAction::Deleted,
+                    ts,
+                ))
+                .unwrap();
+
+            assert_eq!(applied, want_applied, "{case}");
+            assert!(db.export_links(None).unwrap().is_empty(), "{case}");
+            let want_ts = if ts > T_LOCAL { ts } else { T_LOCAL };
+            assert_eq!(
+                tombstone_row(&db, EntityType::Link, &link.id),
+                (TombstoneAction::Deleted, want_ts.to_string()),
+                "{case}"
+            );
+        }
     }
 
     #[test]

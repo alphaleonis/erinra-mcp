@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+- Sync import no longer lets an older archive or unarchive from another machine's file undo a newer one made locally. Previously, unarchiving a memory could be reverted when a machine that had synced the earlier archive re-exported it, and the stale archive then spread to every machine; the same held for an archive undone by an older unarchive.
+
 ### Changed
 - Dependency updates: rusqlite 0.44 (bundled SQLite 3.55), notify 9, sysinfo 0.40, rmcp 3.13, fastembed 7.8, plus compatible updates across the Rust and dashboard dependency trees. Search results can differ slightly from v0.3.0 for the same query; `erinra reembed` recomputes stored embeddings with the new runtime.
 - The dashboard is built with Node 26, SvelteKit 3, Vite 8 and TypeScript 6.
