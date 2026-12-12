@@ -4,7 +4,7 @@
 //! doc comment for the full rationale (`Database` exposes `&self`, not `&mut self`).
 
 use rusqlite::types::Value;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use super::Database;
 use super::error::{DbError, DbResult};
@@ -209,6 +209,7 @@ impl Database {
                 // index is populated by the `memories_embeddings_insert` trigger
                 // (migration_v3).
 
+                follow_local_tombstone(&tx, id)?;
                 tx.commit()?;
                 Ok(ImportAction::Inserted)
             }
@@ -237,13 +238,15 @@ impl Database {
                 // replaced by the `memories_embeddings_update` trigger (migration_v3),
                 // which fires on `UPDATE OF embedding`.
 
+                follow_local_tombstone(&tx, id)?;
                 tx.commit()?;
                 Ok(ImportAction::Updated)
             }
         }
     }
 
-    /// Import a link. It is skipped when its ID already exists or one of its memories does not.
+    /// Import a link. It is skipped when its ID already exists, when one of its memories does not,
+    /// or when this machine has a `deleted` tombstone for it.
     ///
     /// A local link with the same source, target and relation but another ID conflicts with the
     /// incoming link. The link with the later `created_at` wins, and the higher ID wins a tie, so
@@ -291,6 +294,11 @@ impl Database {
         // waiting for `busy_timeout`, while another connection holds the write lock.
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
 
+        // A recreated link gets a new ID, so a deleted ID is never valid again.
+        if local_tombstone(&tx, EntityType::Link, &link.id)?.is_some() {
+            return Ok(ImportAction::Skipped);
+        }
+
         let local: Option<(String, String)> = tx
             .query_row(
                 "SELECT id, created_at FROM links \
@@ -306,7 +314,7 @@ impl Database {
             }
             let incoming_wins = (&link.created_at, &link.id) > (&local_created_at, &local_id);
             let losing_id = if incoming_wins { &local_id } else { &link.id };
-            // A renewed tombstone would never expire while a peer's old file still holds the link.
+            // An existing tombstone keeps its timestamp, so it still expires on time.
             tx.execute(
                 "INSERT INTO tombstones (entity_type, entity_id, action) \
                  VALUES ('link', ?1, 'deleted') ON CONFLICT DO NOTHING",
@@ -339,11 +347,8 @@ impl Database {
     /// Returns whether the entity changed.
     ///
     /// A local tombstone for the same entity that is as new or newer wins, the same tie rule
-    /// as `reconcile_memory`. The entity is then brought in line with the local tombstone, which
-    /// repairs a state that a row or link import overwrote. The incoming tombstone is not stored.
-    ///
-    /// A memory archived after the winning `unarchived` tombstone stays archived, because a row
-    /// import can bring an archive whose own tombstone a peer has already purged.
+    /// as `reconcile_memory`. The entity is then brought in line with the local tombstone, and the
+    /// incoming tombstone is not stored. `set_archive_state` holds the rules for a memory.
     pub fn apply_tombstone(&self, tombstone: &Tombstone) -> DbResult<bool> {
         let entity_type_str = tombstone.entity_type.as_str();
         let entity_id = tombstone.entity_id.as_str();
@@ -351,13 +356,7 @@ impl Database {
         let conn = self.conn();
         let tx = conn.unchecked_transaction()?;
 
-        let local: Option<(TombstoneAction, String)> = tx
-            .query_row(
-                "SELECT action, timestamp FROM tombstones WHERE entity_type = ?1 AND entity_id = ?2",
-                [entity_type_str, entity_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
+        let local = local_tombstone(&tx, tombstone.entity_type, entity_id)?;
         let (action, timestamp, incoming_wins) = match local {
             Some((action, ts)) if ts.as_str() >= tombstone.timestamp.as_str() => {
                 (action, ts, false)
@@ -366,36 +365,7 @@ impl Database {
         };
 
         let changed = match tombstone.entity_type {
-            EntityType::Memory => {
-                let archived_at: Option<Option<String>> = tx
-                    .query_row(
-                        "SELECT archived_at FROM memories WHERE id = ?1",
-                        [entity_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-
-                match (action, archived_at) {
-                    (TombstoneAction::Archived, Some(None)) => {
-                        tx.execute(
-                            "UPDATE memories SET archived_at = ?1 WHERE id = ?2",
-                            rusqlite::params![timestamp, entity_id],
-                        )?;
-                        true
-                    }
-                    (TombstoneAction::Unarchived, Some(Some(at))) if at <= timestamp => {
-                        // MAX keeps a newer edit's time, which later imports are compared against.
-                        tx.execute(
-                            "UPDATE memories SET archived_at = NULL, \
-                             updated_at = MAX(updated_at, ?1) WHERE id = ?2",
-                            rusqlite::params![timestamp, entity_id],
-                        )?;
-                        true
-                    }
-                    // Already in that state, archived after the winning tombstone, or not present.
-                    _ => false,
-                }
-            }
+            EntityType::Memory => set_archive_state(&tx, entity_id, action, &timestamp)?,
             EntityType::Link => tx.execute("DELETE FROM links WHERE id = ?1", [entity_id])? > 0,
         };
 
@@ -409,6 +379,72 @@ impl Database {
         tx.commit()?;
         Ok(changed)
     }
+}
+
+/// Returns the action and timestamp of this machine's tombstone for the entity, or None when it
+/// has no tombstone.
+fn local_tombstone(
+    conn: &Connection,
+    entity_type: EntityType,
+    entity_id: &str,
+) -> rusqlite::Result<Option<(TombstoneAction, String)>> {
+    conn.query_row(
+        "SELECT action, timestamp FROM tombstones WHERE entity_type = ?1 AND entity_id = ?2",
+        [entity_type.as_str(), entity_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+/// Archives or unarchives a memory as its winning tombstone says. Returns whether the memory
+/// changed.
+///
+/// A memory archived after the winning `unarchived` tombstone stays archived, because an imported
+/// row can bring an archive whose own tombstone a peer has already purged.
+fn set_archive_state(
+    conn: &Connection,
+    id: &str,
+    action: TombstoneAction,
+    timestamp: &str,
+) -> rusqlite::Result<bool> {
+    let archived_at: Option<Option<String>> = conn
+        .query_row(
+            "SELECT archived_at FROM memories WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    match (action, archived_at) {
+        (TombstoneAction::Archived, Some(None)) => {
+            conn.execute(
+                "UPDATE memories SET archived_at = ?1 WHERE id = ?2",
+                [timestamp, id],
+            )?;
+            Ok(true)
+        }
+        (TombstoneAction::Unarchived, Some(Some(at))) if at.as_str() <= timestamp => {
+            // MAX keeps a newer edit's time, which later imports are compared against.
+            conn.execute(
+                "UPDATE memories SET archived_at = NULL, \
+                 updated_at = MAX(updated_at, ?1) WHERE id = ?2",
+                [timestamp, id],
+            )?;
+            Ok(true)
+        }
+        // Already in that state, archived after the winning tombstone, or not present.
+        _ => Ok(false),
+    }
+}
+
+/// Brings an imported row's archive state in line with this machine's tombstone for the memory.
+///
+/// The edit in the row can come from a machine that has not seen the local archive or unarchive.
+fn follow_local_tombstone(conn: &Connection, id: &str) -> rusqlite::Result<()> {
+    if let Some((action, timestamp)) = local_tombstone(conn, EntityType::Memory, id)? {
+        set_archive_state(conn, id, action, &timestamp)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -544,18 +580,28 @@ mod tests {
     const T_NEWEST: &str = "2026-05-01T00:00:00.000Z";
 
     fn seed_memory(db: &Database, id: &str, updated_at: &str, archived_at: Option<&str>) {
+        import_row(db, id, "pinned timestamps", updated_at, archived_at);
+    }
+
+    fn import_row(
+        db: &Database,
+        id: &str,
+        content: &str,
+        updated_at: &str,
+        archived_at: Option<&str>,
+    ) -> ImportAction {
         db.import_memory(&ImportMemoryParams {
             id,
-            content: "pinned timestamps",
+            content,
             memory_type: None,
             projects: &[],
             tags: &[],
             created_at: T_CREATED,
             updated_at,
             archived_at,
-            embedding: &test_embedding(&mock_embedder(), "pinned timestamps"),
+            embedding: &test_embedding(&mock_embedder(), content),
         })
-        .unwrap();
+        .unwrap()
     }
 
     /// Record a local tombstone at `T_LOCAL`.
@@ -592,8 +638,8 @@ mod tests {
         }
     }
 
-    /// The memory either matches the local tombstone at `T_LOCAL` or a row import has
-    /// overwritten its archive state.
+    /// The memory's archive state either matches the local tombstone at `T_LOCAL` or contradicts
+    /// it.
     #[test]
     fn apply_tombstone_memory_against_local_tombstone() {
         use TombstoneAction::{Archived, Unarchived};
@@ -715,8 +761,71 @@ mod tests {
         }
     }
 
-    /// The link is either gone, as its local `deleted` tombstone at `T_LOCAL` says, or a
-    /// stale link import has restored it.
+    #[test]
+    fn outdated_row_keeps_local_archive_and_brings_new_content() {
+        let db = test_db();
+        seed_memory(&db, "m1", T_CREATED, Some(T_LOCAL));
+        seed_tombstone(&db, EntityType::Memory, "m1", TombstoneAction::Archived);
+
+        let action = import_row(&db, "m1", "edited on a peer", T_NEWER, None);
+
+        assert_eq!(action, ImportAction::Updated);
+        let memory = &db.get(&["m1"]).unwrap()[0].memory;
+        assert_eq!(memory.content, "edited on a peer");
+        assert_eq!(memory.updated_at, T_NEWER);
+        assert_eq!(memory.archived_at.as_deref(), Some(T_LOCAL));
+        assert_eq!(
+            tombstone_row(&db, EntityType::Memory, "m1"),
+            (TombstoneAction::Archived, T_LOCAL.to_string())
+        );
+    }
+
+    #[test]
+    fn outdated_row_archives_only_when_newer_than_local_unarchive() {
+        // (archived_at in the row, expected archived_at)
+        let cases = [(T_OLDER, None), (T_LOCAL, None), (T_NEWER, Some(T_NEWER))];
+        for (archived_at, want_archived_at) in cases {
+            let case = format!("row archived at {archived_at}");
+            let db = test_db();
+            seed_memory(&db, "m1", T_LOCAL, None);
+            seed_tombstone(&db, EntityType::Memory, "m1", TombstoneAction::Unarchived);
+
+            let action = import_row(&db, "m1", "edited on a peer", T_NEWEST, Some(archived_at));
+
+            assert_eq!(action, ImportAction::Updated, "{case}");
+            let memory = &db.get(&["m1"]).unwrap()[0].memory;
+            assert_eq!(memory.content, "edited on a peer", "{case}");
+            assert_eq!(memory.updated_at, T_NEWEST, "{case}");
+            assert_eq!(memory.archived_at.as_deref(), want_archived_at, "{case}");
+        }
+    }
+
+    /// A tombstone can arrive before the row, because importing it does not need the memory.
+    #[test]
+    fn outdated_row_inserted_after_its_tombstone_follows_it() {
+        use TombstoneAction::{Archived, Unarchived};
+        // (local action, archived_at in the row, expected archived_at, expected updated_at)
+        let cases = [
+            (Archived, None, Some(T_LOCAL), T_OLDER),
+            (Unarchived, Some(T_OLDER), None, T_LOCAL),
+            (Unarchived, Some(T_NEWER), Some(T_NEWER), T_OLDER),
+        ];
+        for (local, archived_at, want_archived_at, want_updated_at) in cases {
+            let case = format!("local {local:?}, row archived at {archived_at:?}");
+            let db = test_db();
+            seed_tombstone(&db, EntityType::Memory, "m1", local);
+
+            let action = import_row(&db, "m1", "from a peer", T_OLDER, archived_at);
+
+            assert_eq!(action, ImportAction::Inserted, "{case}");
+            let memory = &db.get(&["m1"]).unwrap()[0].memory;
+            assert_eq!(memory.archived_at.as_deref(), want_archived_at, "{case}");
+            assert_eq!(memory.updated_at, want_updated_at, "{case}");
+        }
+    }
+
+    /// The link is either gone, as its local `deleted` tombstone at `T_LOCAL` says, or still
+    /// present.
     #[test]
     fn apply_tombstone_link_against_local_tombstone() {
         let emb = mock_embedder();
@@ -844,6 +953,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn outdated_link_does_not_replace_live_link() {
+        let db = test_db();
+        seed_memory(&db, "source", T_CREATED, None);
+        seed_memory(&db, "target", T_CREATED, None);
+        seed_link(&db, "live", T_OLDER);
+        seed_tombstone(&db, EntityType::Link, "deleted", TombstoneAction::Deleted);
+
+        let action = seed_link(&db, "deleted", T_NEWER);
+
+        assert_eq!(action, ImportAction::Skipped);
+        let links = db.export_links(None).unwrap();
+        let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["live"]);
+        assert_eq!(db.export_tombstones(36500).unwrap().len(), 1);
+    }
+
     /// Open a file-backed database with the memories `source` and `target`, while a second
     /// connection holds the write lock with `pending_sql` uncommitted.
     ///
@@ -895,6 +1021,20 @@ mod tests {
         assert!(db.conn().is_autocommit(), "a transaction is still open");
         assert_eq!(db.export_links(None).unwrap().len(), 1);
         assert!(db.export_tombstones(36500).unwrap().is_empty());
+    }
+
+    #[test]
+    fn outdated_link_skipped_when_another_connection_deletes_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let pending = "INSERT INTO tombstones (entity_type, entity_id, action) \
+                       VALUES ('link', 'l1', 'deleted')";
+        let db = db_with_write_lock_held_elsewhere(&dir, pending);
+
+        let action = seed_link(&db, "l1", T_LOCAL);
+
+        assert_eq!(action, ImportAction::Skipped);
+        assert!(db.conn().is_autocommit(), "a transaction is still open");
+        assert!(db.export_links(None).unwrap().is_empty());
     }
 
     #[test]

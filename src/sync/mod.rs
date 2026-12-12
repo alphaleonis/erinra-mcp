@@ -1074,32 +1074,67 @@ mod tests {
     }
 
     #[test]
-    fn resent_archived_tombstone_reverts_archive_undone_by_row_import() {
+    fn outdated_row_rule_lets_real_unarchive_in_same_file_apply() {
         let emb = mock_embedder();
-        let (db_a, db_b, db_c) = (test_db(), test_db(), test_db());
+        let (db_a, db_c) = (test_db(), test_db());
         let id = db_a
             .store(&StoreParams {
-                content: "edited on C, archived on A",
+                content: "archived on A, restored on C",
                 memory_type: None,
                 projects: &[],
                 tags: &[],
                 links: &[],
-                embedding: &test_embedding(&emb, "edited on C, archived on A"),
+                embedding: &test_embedding(&emb, "archived on A, restored on C"),
+            })
+            .unwrap();
+        db_a.archive(&id).unwrap();
+        sync_into(&db_a, &db_c, &emb);
+        db_c.unarchive(&id).unwrap();
+        for sql in [
+            "UPDATE memories SET content = 'edited on C', \
+             updated_at = '2099-01-01T00:00:00.000Z' WHERE id = ?1",
+            "UPDATE tombstones SET timestamp = '2099-01-01T00:00:00.000Z' WHERE entity_id = ?1",
+        ] {
+            assert_eq!(db_c.conn().execute(sql, [&id]).unwrap(), 1);
+        }
+
+        let stats = sync_into(&db_c, &db_a, &emb);
+
+        assert_eq!(stats.memories_updated, 1);
+        let memory = &db_a.get(&[&id]).unwrap()[0].memory;
+        assert_eq!(memory.content, "edited on C");
+        assert!(memory.archived_at.is_none());
+        assert_eq!(
+            local_tombstone_action(&db_a, &id),
+            TombstoneAction::Unarchived
+        );
+    }
+
+    #[test]
+    fn resent_archived_tombstone_archives_memory_left_active() {
+        let emb = mock_embedder();
+        let (db_a, db_b) = (test_db(), test_db());
+        let id = db_a
+            .store(&StoreParams {
+                content: "archived on A",
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                links: &[],
+                embedding: &test_embedding(&emb, "archived on A"),
             })
             .unwrap();
         sync_into(&db_a, &db_b, &emb);
-        sync_into(&db_a, &db_c, &emb);
-        // A pinned edit time on C makes C's active row newer than A's archive, which leaves
-        // updated_at unchanged.
-        db_c.conn()
+        db_a.archive(&id).unwrap();
+        sync_into(&db_a, &db_b, &emb);
+        // A's row contradicts its own tombstone, a state that an import does not write.
+        db_a.conn()
             .execute(
-                "UPDATE memories SET updated_at = '2099-01-01T00:00:00.000Z' WHERE id = ?1",
+                "UPDATE memories SET archived_at = NULL, \
+                 updated_at = '2099-01-01T00:00:00.000Z' WHERE id = ?1",
                 [&id],
             )
             .unwrap();
-        db_a.archive(&id).unwrap();
-        sync_into(&db_a, &db_b, &emb);
-        sync_into(&db_c, &db_a, &emb);
         assert!(db_a.get(&[&id]).unwrap()[0].memory.archived_at.is_none());
 
         let stats = sync_into(&db_b, &db_a, &emb);
@@ -1109,35 +1144,29 @@ mod tests {
     }
 
     #[test]
-    fn resent_deleted_tombstone_removes_link_restored_by_stale_import() {
+    fn resent_deleted_tombstone_removes_link_left_in_place() {
         let emb = mock_embedder();
-        let (db_a, db_b, db_c) = (test_db(), test_db(), test_db());
-        let mut ids = Vec::new();
-        for content in ["link source", "link target"] {
-            ids.push(
-                db_a.store(&StoreParams {
-                    content,
-                    memory_type: None,
-                    projects: &[],
-                    tags: &[],
-                    links: &[],
-                    embedding: &test_embedding(&emb, content),
-                })
-                .unwrap(),
-            );
-        }
-        let link = db_a.link(&ids[0], &ids[1], "related_to").unwrap();
+        let (db_a, db_b) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let link = db_a.link(&source, &target, "related_to").unwrap();
         sync_into(&db_a, &db_b, &emb);
-        sync_into(&db_a, &db_c, &emb);
         db_a.unlink_by_id(&link.id).unwrap();
         sync_into(&db_a, &db_b, &emb);
-        sync_into(&db_c, &db_a, &emb);
-        assert_eq!(db_a.export_links(None).unwrap().len(), 1);
+        // A holds a link that its own tombstone says is deleted, a state that an import does not
+        // write.
+        db_a.conn()
+            .execute(
+                "INSERT INTO links (id, source_id, target_id, relation, created_at) \
+                 VALUES (?1, ?2, ?3, 'related_to', ?4)",
+                [&link.id, &source, &target, &link.created_at],
+            )
+            .unwrap();
+        assert_eq!(link_ids(&db_a), [link.id.as_str()]);
 
         let stats = sync_into(&db_b, &db_a, &emb);
 
         assert_eq!(stats.tombstones_applied, 1);
-        assert!(db_a.export_links(None).unwrap().is_empty());
+        assert!(link_ids(&db_a).is_empty());
     }
 
     /// Store two memories, to be linked by the test.
@@ -1170,6 +1199,22 @@ mod tests {
     fn link_ids(db: &Database) -> Vec<String> {
         let links = db.export_links(None).unwrap();
         links.into_iter().map(|l| l.id).collect()
+    }
+
+    #[test]
+    fn outdated_link_does_not_restore_link_deleted_locally() {
+        let emb = mock_embedder();
+        let (db_a, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let link = db_a.link(&source, &target, "related_to").unwrap();
+        sync_into(&db_a, &db_c, &emb);
+        db_a.unlink_by_id(&link.id).unwrap();
+
+        let stats = sync_into(&db_c, &db_a, &emb);
+
+        assert_eq!(stats.links_inserted, 0);
+        assert_eq!(stats.links_skipped, 1);
+        assert!(link_ids(&db_a).is_empty());
     }
 
     #[test]

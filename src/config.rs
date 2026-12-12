@@ -184,7 +184,7 @@ pub struct SyncConfig {
     pub restore_on_start: bool,
     /// Run final export on shutdown.
     pub export_on_exit: bool,
-    /// Purge tombstones older than this during export (days).
+    /// Purge tombstones older than this when sync starts and at each sync export (days).
     pub tombstone_retention_days: u32,
 }
 

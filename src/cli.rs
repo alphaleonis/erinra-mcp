@@ -132,15 +132,8 @@ pub async fn serve(
     // restore_on_start: import peer exports before MCP server starts
     if config.sync.enabled && config.sync.restore_on_start {
         if config.sync.sync_dir.exists() {
-            let filename = sync::background::resolve_filename(&config.sync.filename);
-            let own_filename = format!("{}.{}", filename, config.sync.format);
             let db_lock = db.lock().expect("db mutex poisoned");
-            match sync::background::restore_from_peers(
-                &db_lock,
-                embedder.as_ref(),
-                &config.sync.sync_dir,
-                &own_filename,
-            ) {
+            match sync::background::restore_on_start(&db_lock, embedder.as_ref(), &config.sync) {
                 Ok(outcome) => {
                     tracing::info!(
                         inserted = outcome.stats.memories_inserted,

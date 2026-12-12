@@ -179,7 +179,7 @@ pub struct FailedPeer {
     pub error: anyhow::Error,
 }
 
-/// Import all peer exports, for restore_on_start and `erinra sync`.
+/// Import all peer exports.
 ///
 /// A peer file that cannot be opened or imported is logged and skipped, and the outcome names it.
 ///
@@ -216,6 +216,29 @@ pub fn restore_from_peers(
     })
 }
 
+/// Import all peer exports when `serve` starts.
+///
+/// It first purges expired tombstones. A peer may have purged its newer tombstone for the same
+/// memory, so an expired local one could undo the peer's change for good.
+///
+/// # Errors
+///
+/// Fails, without importing, when the purge fails. It also fails when the sync directory cannot
+/// be read.
+pub fn restore_on_start(
+    db: &Database,
+    embedder: &dyn Embedder,
+    config: &SyncConfig,
+) -> Result<RestoreOutcome> {
+    use anyhow::Context;
+
+    db.purge_old_tombstones(config.tombstone_retention_days)
+        .context("failed to purge expired tombstones")?;
+
+    let own_filename = format!("{}.{}", resolve_filename(&config.filename), config.format);
+    restore_from_peers(db, embedder, &config.sync_dir, &own_filename)
+}
+
 /// Handle for the background sync task. Drop triggers shutdown.
 pub struct SyncHandle {
     shutdown_tx: broadcast::Sender<()>,
@@ -228,6 +251,9 @@ pub struct SyncHandle {
 impl SyncHandle {
     /// Start background sync (periodic export + watcher/poller for import).
     /// First export fires immediately.
+    ///
+    /// It purges expired tombstones before it starts the tasks, because the first import can run
+    /// before the first export. A purge that fails is logged, and the sync still starts.
     pub async fn start(
         db: Arc<Mutex<Database>>,
         embedder: Arc<dyn Embedder>,
@@ -240,6 +266,13 @@ impl SyncHandle {
         let sync_dir = config.sync_dir.clone();
         let export_path = sync_dir.join(&export_filename);
         let tombstone_retention_days = config.tombstone_retention_days;
+
+        {
+            let db = db.lock().expect("db mutex poisoned");
+            if let Err(e) = db.purge_old_tombstones(tombstone_retention_days) {
+                tracing::error!("failed to purge expired tombstones: {e:#}");
+            }
+        }
 
         // -- Export task --
         let export_db = db.clone();
@@ -1025,6 +1058,104 @@ mod tests {
                 "resolved filename should not contain '{ch}'"
             );
         }
+    }
+
+    // ── expired tombstone tests ──────────────────────────────────────
+
+    /// Create two machines that differ in one memory, and return both with the memory's ID.
+    ///
+    /// The first one archived the memory and has been offline past the retention window since. The
+    /// second one synced the archive, unarchived the memory, and purged that tombstone when it
+    /// wrote `peer.jsonl`.
+    fn machine_offline_past_retention(sync_dir: &Path) -> (Database, Database, String) {
+        let exec = |db: &Database, sql: &str| assert_eq!(db.conn().execute(sql, []).unwrap(), 1);
+
+        let offline = test_db();
+        let id = store_test_memory(&offline, "archived, then restored on the peer");
+        offline.archive(&id).unwrap();
+        exec(
+            &offline,
+            "UPDATE memories SET updated_at = '2020-01-01T00:00:00.000Z', \
+             archived_at = '2020-01-02T00:00:00.000Z'",
+        );
+        exec(
+            &offline,
+            "UPDATE tombstones SET timestamp = '2020-01-02T00:00:00.000Z'",
+        );
+
+        let peer = test_db();
+        let bytes = export_to_bytes(&offline, &ExportOptions::default()).unwrap();
+        crate::sync::import(
+            &peer,
+            |texts| mock_embedder().embed_documents(texts),
+            &mut bytes.as_slice(),
+        )
+        .unwrap();
+        peer.unarchive(&id).unwrap();
+        exec(
+            &peer,
+            "UPDATE memories SET updated_at = '2020-01-03T00:00:00.000Z'",
+        );
+        exec(
+            &peer,
+            "UPDATE tombstones SET timestamp = '2020-01-03T00:00:00.000Z'",
+        );
+        let opts = ExportOptions {
+            purge: true,
+            ..ExportOptions::default()
+        };
+        atomic_export(&peer, &sync_dir.join("peer.jsonl"), &opts).unwrap();
+
+        (offline, peer, id)
+    }
+
+    fn is_active(db: &Database, id: &str) -> bool {
+        db.get(&[id]).unwrap()[0].memory.archived_at.is_none()
+    }
+
+    #[test]
+    fn expired_tombstone_does_not_undo_peer_unarchive_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (offline, peer, id) = machine_offline_past_retention(dir.path());
+        let config = test_sync_config(dir.path());
+        assert!(!is_active(&offline, &id));
+
+        let outcome = restore_on_start(&offline, &mock_embedder(), &config).unwrap();
+
+        assert_eq!(outcome.stats.memories_updated, 1);
+        assert!(is_active(&offline, &id));
+
+        let own_path = dir.path().join("test-machine.jsonl");
+        atomic_export(&offline, &own_path, &ExportOptions::default()).unwrap();
+        restore_from_peers(&peer, &mock_embedder(), dir.path(), "peer.jsonl").unwrap();
+        assert!(is_active(&peer, &id));
+    }
+
+    #[tokio::test]
+    async fn expired_tombstone_is_purged_before_first_poll_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let (offline, _peer, id) = machine_offline_past_retention(dir.path());
+        let mut config = test_sync_config(dir.path());
+        config.poll_interval = 1;
+        let db = Arc::new(Mutex::new(offline));
+
+        let handle = SyncHandle::start(db.clone(), Arc::new(mock_embedder()), config)
+            .await
+            .unwrap();
+
+        // This runtime has one thread, so the export and import tasks first run at the sleep below.
+        assert!(!dir.path().join("test-machine.jsonl").exists());
+        let tombstones = db.lock().unwrap().export_tombstones(36500).unwrap();
+        assert!(tombstones.is_empty(), "{tombstones:?}");
+
+        for _ in 0..100 {
+            if is_active(&db.lock().unwrap(), &id) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(is_active(&db.lock().unwrap(), &id));
+        handle.shutdown().await.unwrap();
     }
 
     // ── import_from_file tests ────────────────────────────────────────

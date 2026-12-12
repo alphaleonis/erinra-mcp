@@ -296,7 +296,7 @@ export_interval = 900                # Seconds between periodic exports
 poll_interval = 0                    # 0 = filesystem watching, >0 = polling interval (seconds)
 restore_on_start = false             # Import peer exports before MCP server starts
 export_on_exit = false               # Run final export on shutdown
-tombstone_retention_days = 90        # Purge tombstones older than this during export (days)
+tombstone_retention_days = 90        # Purge tombstones older than this at sync start and each sync export (days)
 ```
 
 | Env var | Config key |
