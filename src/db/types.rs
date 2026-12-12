@@ -157,6 +157,14 @@ pub struct StoreParams<'a> {
     pub embedding: &'a [f32],
 }
 
+/// Result of a store operation.
+#[derive(Debug, Clone)]
+pub struct StoreResult {
+    pub id: String,
+    /// The ids of the memories that this call archived through a `supersedes` link.
+    pub archived: Vec<String>,
+}
+
 /// Parameters for updating an existing memory.
 ///
 /// - `Option<T>`: `None` = no change. Used for non-nullable fields and collection fields
@@ -315,6 +323,14 @@ pub struct MergeParams<'a> {
 #[derive(Debug, Clone)]
 pub struct MergeResult {
     pub id: String,
+    pub archived: Vec<String>,
+}
+
+/// Result of a link operation.
+#[derive(Debug, Clone)]
+pub struct LinkResult {
+    pub link: Link,
+    /// The id of the target when this call archived it through a `supersedes` link, or empty.
     pub archived: Vec<String>,
 }
 

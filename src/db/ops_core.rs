@@ -26,8 +26,14 @@ impl Database {
     /// Insert a new memory with its projects, tags, links, and embedding.
     /// Returns the generated UUID.
     ///
-    /// A `supersedes` link archives its target, as in [`Database::link`].
+    /// A `supersedes` link archives its target, as in [`Database::link_reporting_archived`].
     pub fn store(&self, p: &StoreParams) -> DbResult<String> {
+        Ok(self.store_reporting_archived(p)?.id)
+    }
+
+    /// Insert a memory as [`Database::store`] does, and also report the memories it archived.
+    /// A target that was already archived is not reported.
+    pub fn store_reporting_archived(&self, p: &StoreParams) -> DbResult<StoreResult> {
         // Safety net: enforce limit regardless of caller (MCP, import, etc.).
         let max = self.max_content_size();
         if p.content.len() > max {
@@ -77,6 +83,7 @@ impl Database {
         }
 
         // Insert links (this memory as source).
+        let mut archived = Vec::new();
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO links (id, source_id, target_id, relation) VALUES (?1, ?2, ?3, ?4)",
@@ -84,8 +91,8 @@ impl Database {
             for &&(target_id, relation) in &unique_links {
                 let link_id = Uuid::new_v4().to_string();
                 stmt.execute(rusqlite::params![link_id, id, target_id, relation])?;
-                if relation == SUPERSEDES {
-                    archive_memory(&tx, target_id)?;
+                if relation == SUPERSEDES && archive_memory(&tx, target_id)? {
+                    archived.push(target_id.to_string());
                 }
             }
         }
@@ -95,7 +102,7 @@ impl Database {
         // `memories_embeddings_insert` trigger (migration_v3) — no explicit vec write here.
 
         tx.commit()?;
-        Ok(id)
+        Ok(StoreResult { id, archived })
     }
 
     // ── update ───────────────────────────────────────────────────────────
@@ -624,7 +631,15 @@ impl Database {
 
     // ── link / unlink ────────────────────────────────────────────────────
 
-    /// Create a directional link between two memories.
+    /// Create a link as [`Database::link_reporting_archived`] does, and return only the link.
+    pub fn link(&self, source_id: &str, target_id: &str, relation: &str) -> DbResult<Link> {
+        Ok(self
+            .link_reporting_archived(source_id, target_id, relation)?
+            .link)
+    }
+
+    /// Create a directional link between two memories, and report whether it archived the target.
+    /// A target that was already archived is not reported.
     ///
     /// A `supersedes` link also archives the target, as `merge` does, so default search, list
     /// and similar-memory results exclude the replaced memory.
@@ -635,7 +650,12 @@ impl Database {
     /// - `NotFound` when the source or the target memory does not exist.
     /// - `DuplicateLink` when the same source, target and relation are already linked.
     /// - `AlreadyArchived` for a `supersedes` link from an archived source to an active target.
-    pub fn link(&self, source_id: &str, target_id: &str, relation: &str) -> DbResult<Link> {
+    pub fn link_reporting_archived(
+        &self,
+        source_id: &str,
+        target_id: &str,
+        relation: &str,
+    ) -> DbResult<LinkResult> {
         if source_id == target_id {
             return Err(DbError::InvalidInput {
                 message: "source and target must be different memories".into(),
@@ -695,8 +715,9 @@ impl Database {
         }
         insert_result?;
 
-        if relation == SUPERSEDES {
-            archive_memory(&tx, target_id)?;
+        let mut archived = Vec::new();
+        if relation == SUPERSEDES && archive_memory(&tx, target_id)? {
+            archived.push(target_id.to_string());
         }
 
         let created_at: String =
@@ -706,13 +727,16 @@ impl Database {
 
         tx.commit()?;
 
-        Ok(Link {
-            id,
-            source_id: source_id.to_string(),
-            target_id: target_id.to_string(),
-            relation: relation.to_string(),
-            created_at,
-            content: None,
+        Ok(LinkResult {
+            link: Link {
+                id,
+                source_id: source_id.to_string(),
+                target_id: target_id.to_string(),
+                relation: relation.to_string(),
+                created_at,
+                content: None,
+            },
+            archived,
         })
     }
 
@@ -3628,5 +3652,68 @@ mod tests {
         let fetched = db.get(&[&target]).unwrap();
         assert!(fetched[0].memory.archived_at.is_none());
         assert_eq!(memory_tombstone_count(&db, &target), 0);
+    }
+
+    #[test]
+    fn link_supersedes_reports_archived_target() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old");
+        let new = store_text(&db, &emb, "new");
+
+        let result = db
+            .link_reporting_archived(&new, &old, "supersedes")
+            .unwrap();
+
+        assert_eq!(result.archived, [old]);
+    }
+
+    #[test]
+    fn link_supersedes_to_archived_target_reports_archived_empty() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old");
+        let new = store_text(&db, &emb, "new");
+        db.archive(&old).unwrap();
+
+        let result = db
+            .link_reporting_archived(&new, &old, "supersedes")
+            .unwrap();
+
+        assert!(result.archived.is_empty(), "got: {:?}", result.archived);
+    }
+
+    #[test]
+    fn link_non_supersedes_reports_archived_empty() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let target = store_text(&db, &emb, "target");
+        let source = store_text(&db, &emb, "source");
+
+        let result = db
+            .link_reporting_archived(&source, &target, "related_to")
+            .unwrap();
+
+        assert!(result.archived.is_empty(), "got: {:?}", result.archived);
+    }
+
+    #[test]
+    fn store_supersedes_link_reports_archived_target() {
+        let db = test_db();
+        let emb = mock_embedder();
+        let old = store_text(&db, &emb, "old");
+
+        let result = db
+            .store_reporting_archived(&StoreParams {
+                content: "new",
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                links: &[(&old, "supersedes")],
+                embedding: &test_embedding(&emb, "new"),
+            })
+            .unwrap();
+
+        assert_eq!(result.archived, [old]);
     }
 }

@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - MCP tool `unarchive`, which restores a memory archived by `archive`, `merge` or a `supersedes` link, so an agent can undo a mistaken archive. Links are left in place; `unlink` removes one.
+- The MCP `store` and `link` responses include `archived`, the IDs of the memories that the call archived through a `supersedes` link. It is empty when nothing was archived, and leaves out a target that was already archived.
 
 ### Changed
 - Dependency updates: rusqlite 0.44 (bundled SQLite 3.55), notify 9, sysinfo 0.40, rmcp 3.13, fastembed 7.8, plus compatible updates across the Rust and dashboard dependency trees. Search results can differ slightly from v0.3.0 for the same query; `erinra reembed` recomputes stored embeddings with the new runtime.

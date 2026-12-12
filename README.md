@@ -68,7 +68,7 @@ erinra dash
 
 | Tool | Description |
 |------|-------------|
-| **store** | Save a memory. Returns similar existing memories for dedup detection. A `supersedes` entry in `links` archives its target memory. |
+| **store** | Save a memory. Returns similar existing memories for dedup detection. A `supersedes` entry in `links` archives its target memory, and `archived` lists the IDs of the memories archived by the call. |
 | **search** | Find memories by semantic similarity and keyword matching. |
 | **get** | Fetch full details of specific memories by ID. |
 | **list** | Browse and filter memories without a search query. |
@@ -78,7 +78,7 @@ erinra dash
 | **archive** | Soft-delete a memory. Excluded from search/list by default. |
 | **unarchive** | Restore a memory archived by `archive`, `merge` or a `supersedes` link. Leaves links in place. |
 | **merge** | Combine multiple memories into one. Archives sources with `supersedes` links. |
-| **link** | Create a directed relationship between memories. A `supersedes` link also archives the target memory. |
+| **link** | Create a directed relationship between memories. A `supersedes` link also archives the target memory, and `archived` lists its ID if the call archived it. |
 | **unlink** | Remove a relationship. |
 
 ## CLI Commands

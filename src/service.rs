@@ -189,10 +189,12 @@ impl ResolvedTimeFilters {
 
 // ── Response types ─────────────────────────────────────────────────────
 
-/// Result of a store operation: the new ID plus threshold-filtered similar memories.
+/// Result of a store operation: the new ID, the IDs of the memories it archived, and
+/// threshold-filtered similar memories.
 #[derive(Debug)]
 pub struct StoredMemory {
     pub id: String,
+    pub archived: Vec<String>,
     pub similar: Vec<(Memory, f64)>,
 }
 
@@ -462,7 +464,7 @@ impl MemoryService {
         let embedding = self.embed_document(&req.content).await?;
 
         let config = Arc::clone(&self.config);
-        let (id, similar_raw) = self
+        let (stored, similar_raw) = self
             .db_op(move |db| {
                 let projects_ref: Vec<&str> = req.projects.iter().map(|s| s.as_str()).collect();
                 let tags_ref: Vec<&str> = req.tags.iter().map(|s| s.as_str()).collect();
@@ -472,7 +474,7 @@ impl MemoryService {
                     .map(|(t, r)| (t.as_str(), r.as_str()))
                     .collect();
 
-                let id = db.store(&StoreParams {
+                let stored = db.store_reporting_archived(&StoreParams {
                     content: &req.content,
                     memory_type: req.memory_type.as_deref(),
                     projects: &projects_ref,
@@ -484,16 +486,17 @@ impl MemoryService {
                 let similar_raw = db.find_similar(
                     &embedding,
                     config.similar_limit,
-                    &[&id],
+                    &[&stored.id],
                     Some(config.content_max_length),
                 )?;
 
-                Ok((id, similar_raw))
+                Ok((stored, similar_raw))
             })
             .await?;
 
         Ok(StoredMemory {
-            id,
+            id: stored.id,
+            archived: stored.archived,
             similar: self.filter_by_threshold(similar_raw),
         })
     }
@@ -603,12 +606,17 @@ impl MemoryService {
         .await
     }
 
-    /// Create a directed link between two memories.
-    pub async fn link(&self, source: &str, target: &str, relation: &str) -> ServiceResult<Link> {
+    /// Create a directed link between two memories, and report whether it archived the target.
+    pub async fn link(
+        &self,
+        source: &str,
+        target: &str,
+        relation: &str,
+    ) -> ServiceResult<LinkResult> {
         let source = source.to_owned();
         let target = target.to_owned();
         let relation = relation.to_owned();
-        self.db_op(move |db| db.link(&source, &target, &relation))
+        self.db_op(move |db| db.link_reporting_archived(&source, &target, &relation))
             .await
     }
 
@@ -1452,7 +1460,7 @@ mod tests {
             .unwrap();
 
         // Create a link.
-        let link = svc.link(&m1.id, &m2.id, "related_to").await.unwrap();
+        let link = svc.link(&m1.id, &m2.id, "related_to").await.unwrap().link;
 
         assert!(!link.id.is_empty());
         assert_eq!(link.source_id, m1.id);
@@ -1464,7 +1472,7 @@ mod tests {
         assert_eq!(removed, 1);
 
         // Create another link, then unlink by endpoints.
-        let link2 = svc.link(&m1.id, &m2.id, "supersedes").await.unwrap();
+        let link2 = svc.link(&m1.id, &m2.id, "supersedes").await.unwrap().link;
         assert!(!link2.id.is_empty());
 
         let removed2 = svc

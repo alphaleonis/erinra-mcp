@@ -540,6 +540,64 @@ mod tests {
         assert_eq!(extract_text(&result), "memory 'no-such-id' does not exist");
     }
 
+    #[tokio::test]
+    async fn tool_link_reports_archived_target_only_for_supersedes() {
+        let server = test_server();
+        let target = store_memory(&server, "Use tabs").await;
+        let source = store_memory(&server, "Use spaces").await;
+
+        for (relation, archived) in [("related_to", json!([])), ("supersedes", json!([target]))] {
+            let result = server
+                .tool_link(input(json!({
+                    "source_id": source,
+                    "target_id": target,
+                    "relation": relation
+                })))
+                .await
+                .unwrap();
+            assert_eq!(success_json(result)["archived"], archived, "{relation}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_store_reports_archived_only_for_targets_it_archived() {
+        let server = test_server();
+        let active = store_memory(&server, "active target").await;
+        let already_archived = store_memory(&server, "archived target").await;
+        let related = store_memory(&server, "related target").await;
+        let result = server
+            .tool_archive(input(json!({ "id": already_archived })))
+            .await
+            .unwrap();
+        success_json(result);
+
+        let result = server
+            .tool_store(input(json!({
+                "content": "replacement",
+                "links": [
+                    { "target_id": related, "relation": "related_to" },
+                    { "target_id": already_archived, "relation": "supersedes" },
+                    { "target_id": active, "relation": "supersedes" }
+                ]
+            })))
+            .await
+            .unwrap();
+
+        assert_eq!(success_json(result)["archived"], json!([active]));
+    }
+
+    #[tokio::test]
+    async fn tool_store_without_links_reports_archived_empty() {
+        let server = test_server();
+
+        let result = server
+            .tool_store(input(json!({ "content": "standalone" })))
+            .await
+            .unwrap();
+
+        assert_eq!(success_json(result)["archived"], json!([]));
+    }
+
     #[test]
     fn from_memory_to_memory_response_serde() {
         let mem = Memory {

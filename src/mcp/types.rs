@@ -229,6 +229,7 @@ pub(crate) struct ListInput {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct StoreResponse {
     pub id: String,
+    pub archived: Vec<String>,
     pub similar: Vec<SimilarMemoryResponse>,
 }
 
@@ -251,6 +252,16 @@ pub(crate) struct MergeResponse {
     pub id: String,
     pub archived: Vec<String>,
     pub similar: Vec<SimilarMemoryResponse>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LinkResponse {
+    pub id: String,
+    pub source_id: String,
+    pub target_id: String,
+    pub relation: String,
+    pub created_at: String,
+    pub archived: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -429,6 +440,7 @@ impl From<crate::service::StoredMemory> for StoreResponse {
     fn from(sm: crate::service::StoredMemory) -> Self {
         Self {
             id: sm.id,
+            archived: sm.archived,
             similar: sm
                 .similar
                 .into_iter()
@@ -443,6 +455,20 @@ impl From<crate::service::StoredMemory> for StoreResponse {
                     truncated: mem.truncated,
                 })
                 .collect(),
+        }
+    }
+}
+
+impl From<LinkResult> for LinkResponse {
+    fn from(result: LinkResult) -> Self {
+        let link = result.link;
+        Self {
+            id: link.id,
+            source_id: link.source_id,
+            target_id: link.target_id,
+            relation: link.relation,
+            created_at: link.created_at,
+            archived: result.archived,
         }
     }
 }
@@ -556,6 +582,7 @@ mod tests {
     fn stored_memory_converts_to_store_response() {
         let sm = StoredMemory {
             id: "new-id".to_string(),
+            archived: vec!["old-id".to_string()],
             similar: vec![
                 (sample_memory("sim-1", "similar content 1"), 0.92),
                 (sample_memory("sim-2", "similar content 2"), 0.85),
@@ -564,6 +591,7 @@ mod tests {
 
         let resp = StoreResponse::from(sm);
         assert_eq!(resp.id, "new-id");
+        assert_eq!(resp.archived, vec!["old-id"]);
         assert_eq!(resp.similar.len(), 2);
         assert_eq!(resp.similar[0].id, "sim-1");
         assert_eq!(resp.similar[0].content, "similar content 1");
@@ -582,6 +610,7 @@ mod tests {
 
         let sm = StoredMemory {
             id: "new-id".to_string(),
+            archived: vec![],
             similar: vec![(mem, 0.90)],
         };
 
@@ -683,6 +712,38 @@ mod tests {
         assert_eq!(resp.similar.len(), 1);
         assert_eq!(resp.similar[0].id, "sim-1");
         assert_eq!(resp.similar[0].similarity, 0.88);
+    }
+
+    // ── LinkResult → LinkResponse ──
+
+    #[test]
+    fn link_response_serializes_all_fields_at_top_level() {
+        let result = |archived: Vec<String>| LinkResult {
+            link: Link {
+                id: "link-1".to_string(),
+                source_id: "new-id".to_string(),
+                target_id: "old-id".to_string(),
+                relation: "supersedes".to_string(),
+                created_at: "2025-06-15T00:00:00.000Z".to_string(),
+                content: None,
+            },
+            archived,
+        };
+
+        for archived in [vec![], vec!["old-id".to_string()]] {
+            let resp = LinkResponse::from(result(archived.clone()));
+            assert_eq!(
+                serde_json::to_value(resp).unwrap(),
+                serde_json::json!({
+                    "id": "link-1",
+                    "source_id": "new-id",
+                    "target_id": "old-id",
+                    "relation": "supersedes",
+                    "created_at": "2025-06-15T00:00:00.000Z",
+                    "archived": archived,
+                })
+            );
+        }
     }
 
     // ── Behavior 7: ContextInput → ContextRequest ──
