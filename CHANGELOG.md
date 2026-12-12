@@ -6,6 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 - Sync import no longer lets an older archive or unarchive from another machine's file undo a newer one made locally. Previously, unarchiving a memory could be reverted when a machine that had synced the earlier archive re-exported it, and the stale archive then spread to every machine; the same held for an archive undone by an older unarchive.
+- Sync import no longer fails when two machines hold the same link under different IDs, for example after a link was deleted and recreated on one machine, or created on both. Previously the import stopped at that link with a `UNIQUE constraint failed` error, so archives, unarchives and deletions from that machine stopped arriving. The newest link is now kept on every machine.
+- One damaged or half-copied peer file no longer stops `serve`'s startup import or `erinra sync` from importing the other machines' files. `erinra sync` imports every file it can, then exits with an error that names the files that failed; at startup, `serve` logs the failures and continues.
 
 ### Added
 - MCP tool `unarchive`, which restores a memory archived by `archive`, `merge` or a `supersedes` link, so an agent can undo a mistaken archive. Links are left in place; `unlink` removes one.

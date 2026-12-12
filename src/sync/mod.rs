@@ -1140,6 +1140,99 @@ mod tests {
         assert!(db_a.export_links(None).unwrap().is_empty());
     }
 
+    /// Store two memories, to be linked by the test.
+    fn store_endpoints(db: &Database, emb: &MockEmbedder) -> [String; 2] {
+        ["link source", "link target"].map(|content| {
+            db.store(&StoreParams {
+                content,
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                links: &[],
+                embedding: &test_embedding(emb, content),
+            })
+            .unwrap()
+        })
+    }
+
+    /// Pin a link's `created_at`, so that two links of one test never tie.
+    fn set_link_created_at(db: &Database, id: &str, created_at: &str) {
+        let updated = db
+            .conn()
+            .execute(
+                "UPDATE links SET created_at = ?1 WHERE id = ?2",
+                [created_at, id],
+            )
+            .unwrap();
+        assert_eq!(updated, 1);
+    }
+
+    fn link_ids(db: &Database) -> Vec<String> {
+        let links = db.export_links(None).unwrap();
+        links.into_iter().map(|l| l.id).collect()
+    }
+
+    #[test]
+    fn same_link_deleted_and_recreated_reaches_machine_with_old_link() {
+        let emb = mock_embedder();
+        let (db_a, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let old = db_a.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db_a, &old.id, "2026-01-01T00:00:00.000Z");
+        sync_into(&db_a, &db_c, &emb);
+
+        db_a.unlink_by_id(&old.id).unwrap();
+        let recreated = db_a.link(&source, &target, "related_to").unwrap();
+        let stats = sync_into(&db_a, &db_c, &emb);
+
+        assert_eq!(stats.links_inserted, 1);
+        assert_eq!(link_ids(&db_c), [recreated.id]);
+    }
+
+    #[test]
+    fn same_link_created_on_both_machines_ends_up_under_one_id() {
+        let emb = mock_embedder();
+        let (db_a, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        sync_into(&db_a, &db_c, &emb);
+        let older = db_a.link(&source, &target, "related_to").unwrap();
+        let newer = db_c.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db_a, &older.id, "2026-01-01T00:00:00.000Z");
+        set_link_created_at(&db_c, &newer.id, "2026-01-02T00:00:00.000Z");
+
+        let stats = sync_into(&db_a, &db_c, &emb);
+        assert_eq!(stats.links_inserted, 0);
+        assert_eq!(stats.links_skipped, 1);
+        sync_into(&db_c, &db_a, &emb);
+
+        assert_eq!(link_ids(&db_a), [newer.id.clone()]);
+        assert_eq!(link_ids(&db_c), [newer.id]);
+    }
+
+    #[test]
+    fn same_link_from_two_machines_resolves_alike_in_either_import_order() {
+        let emb = mock_embedder();
+        let (db_a, db_b) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        sync_into(&db_a, &db_b, &emb);
+        let older = db_a.link(&source, &target, "related_to").unwrap();
+        let newer = db_b.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db_a, &older.id, "2026-01-01T00:00:00.000Z");
+        set_link_created_at(&db_b, &newer.id, "2026-01-02T00:00:00.000Z");
+
+        for order in [[&db_a, &db_b], [&db_b, &db_a]] {
+            let db_c = test_db();
+            for peer in order {
+                sync_into(peer, &db_c, &emb);
+            }
+            assert_eq!(link_ids(&db_c), [newer.id.as_str()]);
+            assert_eq!(
+                local_tombstone_action(&db_c, &older.id),
+                TombstoneAction::Deleted
+            );
+        }
+    }
+
     #[test]
     fn machines_converge_on_newest_edit_when_tombstone_repair_unarchives() {
         // Tombstones past the retention window are not exported, so the pinned times lie in

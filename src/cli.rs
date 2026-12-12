@@ -141,10 +141,11 @@ pub async fn serve(
                 &config.sync.sync_dir,
                 &own_filename,
             ) {
-                Ok(stats) => {
+                Ok(outcome) => {
                     tracing::info!(
-                        inserted = stats.memories_inserted,
-                        updated = stats.memories_updated,
+                        inserted = outcome.stats.memories_inserted,
+                        updated = outcome.stats.memories_updated,
+                        failed_files = outcome.failed.len(),
                         "restore_on_start complete"
                     );
                 }
@@ -473,12 +474,13 @@ pub async fn run_sync(data_dir: &Path, config: &config::Config, force: bool) -> 
     }
 
     // Import peer files.
-    let import_stats = sync::background::restore_from_peers(
+    let outcome = sync::background::restore_from_peers(
         &db,
         &embedder,
         &config.sync.sync_dir,
         &export_filename,
     )?;
+    let import_stats = &outcome.stats;
     eprintln!(
         "Import complete: {} inserted, {} updated, {} skipped (memories); \
          {} inserted, {} skipped (links); {} applied, {} skipped (tombstones)",
@@ -491,7 +493,7 @@ pub async fn run_sync(data_dir: &Path, config: &config::Config, force: bool) -> 
         import_stats.tombstones_skipped,
     );
 
-    Ok(())
+    outcome.ensure_complete()
 }
 
 /// Run the `reembed` subcommand.

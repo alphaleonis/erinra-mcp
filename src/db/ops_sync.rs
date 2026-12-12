@@ -3,8 +3,8 @@
 //! Uses `unchecked_transaction()` for the same reason as `ops_core` — see that module's
 //! doc comment for the full rationale (`Database` exposes `&self`, not `&mut self`).
 
-use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
 
 use super::Database;
 use super::error::{DbError, DbResult};
@@ -243,7 +243,12 @@ impl Database {
         }
     }
 
-    /// Import a link. Inserts if the link ID doesn't exist, skips otherwise.
+    /// Import a link. It is skipped when its ID already exists or one of its memories does not.
+    ///
+    /// A local link with the same source, target and relation but another ID conflicts with the
+    /// incoming link. The link with the later `created_at` wins, and the higher ID wins a tie, so
+    /// every machine keeps the same one. The losing ID gets a `deleted` tombstone, which also
+    /// removes that link on machines that have not seen the conflict.
     pub fn import_link(&self, link: &Link) -> DbResult<ImportAction> {
         let conn = self.conn();
 
@@ -282,7 +287,39 @@ impl Database {
             return Ok(ImportAction::Skipped);
         }
 
-        conn.execute(
+        // After the read below, a deferred transaction would fail at its first write, without
+        // waiting for `busy_timeout`, while another connection holds the write lock.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+
+        let local: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, created_at FROM links \
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                [&link.source_id, &link.target_id, &link.relation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((local_id, local_created_at)) = local {
+            // Another process imported this link after the check above.
+            if local_id == link.id {
+                return Ok(ImportAction::Skipped);
+            }
+            let incoming_wins = (&link.created_at, &link.id) > (&local_created_at, &local_id);
+            let losing_id = if incoming_wins { &local_id } else { &link.id };
+            // A renewed tombstone would never expire while a peer's old file still holds the link.
+            tx.execute(
+                "INSERT INTO tombstones (entity_type, entity_id, action) \
+                 VALUES ('link', ?1, 'deleted') ON CONFLICT DO NOTHING",
+                [losing_id],
+            )?;
+            if !incoming_wins {
+                tx.commit()?;
+                return Ok(ImportAction::Skipped);
+            }
+            tx.execute("DELETE FROM links WHERE id = ?1", [&local_id])?;
+        }
+
+        tx.execute(
             "INSERT INTO links (id, source_id, target_id, relation, created_at) \
              VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![
@@ -293,6 +330,7 @@ impl Database {
                 link.created_at
             ],
         )?;
+        tx.commit()?;
 
         Ok(ImportAction::Inserted)
     }
@@ -734,6 +772,165 @@ mod tests {
                 "{case}"
             );
         }
+    }
+
+    fn seed_link(db: &Database, id: &str, created_at: &str) -> ImportAction {
+        db.import_link(&Link {
+            id: id.into(),
+            source_id: "source".into(),
+            target_id: "target".into(),
+            relation: "related_to".into(),
+            created_at: created_at.into(),
+            content: None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn import_link_same_link_tie_goes_to_higher_id() {
+        use ImportAction::{Inserted, Skipped};
+        // (local id, incoming id, expected action)
+        let cases = [("l1", "l2", Inserted), ("l2", "l1", Skipped)];
+        for (local, incoming, want) in cases {
+            let db = test_db();
+            seed_memory(&db, "source", T_CREATED, None);
+            seed_memory(&db, "target", T_CREATED, None);
+            seed_link(&db, local, T_LOCAL);
+
+            let action = seed_link(&db, incoming, T_LOCAL);
+
+            assert_eq!(action, want, "local {local}, incoming {incoming}");
+            let links = db.export_links(None).unwrap();
+            let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
+            assert_eq!(ids, ["l2"], "local {local}, incoming {incoming}");
+        }
+    }
+
+    #[test]
+    fn import_link_same_link_loser_gets_deleted_tombstone() {
+        // (local created_at, incoming created_at, losing id, loser already has a tombstone)
+        let cases = [
+            (T_OLDER, T_NEWER, "local", false),
+            (T_OLDER, T_NEWER, "local", true),
+            (T_NEWER, T_OLDER, "incoming", false),
+            (T_NEWER, T_OLDER, "incoming", true),
+        ];
+        for (local_at, incoming_at, loser, has_tombstone) in cases {
+            let case = format!("{loser} link loses, has tombstone: {has_tombstone}");
+            let db = test_db();
+            seed_memory(&db, "source", T_CREATED, None);
+            seed_memory(&db, "target", T_CREATED, None);
+            seed_link(&db, "local", local_at);
+            if has_tombstone {
+                seed_tombstone(&db, EntityType::Link, loser, TombstoneAction::Deleted);
+            }
+            let before: String = db
+                .conn()
+                .query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now')", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+
+            seed_link(&db, "incoming", incoming_at);
+
+            let (action, timestamp) = tombstone_row(&db, EntityType::Link, loser);
+            assert_eq!(action, TombstoneAction::Deleted, "{case}");
+            if has_tombstone {
+                assert_eq!(timestamp, T_LOCAL, "{case}");
+            } else {
+                assert!(timestamp >= before, "{case}: {timestamp} < {before}");
+            }
+            assert_eq!(db.export_tombstones(36500).unwrap().len(), 1, "{case}");
+        }
+    }
+
+    /// Open a file-backed database with the memories `source` and `target`, while a second
+    /// connection holds the write lock with `pending_sql` uncommitted.
+    ///
+    /// The second connection commits when the database first waits for the lock. A statement that
+    /// fails without waiting therefore never sees the lock released.
+    fn db_with_write_lock_held_elsewhere(dir: &tempfile::TempDir, pending_sql: &str) -> Database {
+        let path = dir.path().join("db.sqlite");
+        let mut db = Database::open(&path, &DbConfig::default()).unwrap();
+        seed_memory(&db, "source", T_CREATED, None);
+        seed_memory(&db, "target", T_CREATED, None);
+
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        holder.execute_batch(pending_sql).unwrap();
+        let mut holder = Some(holder);
+        db.conn
+            .busy_handler(Some(move |_attempt| {
+                holder
+                    .take()
+                    .is_some_and(|conn| conn.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn import_link_waits_for_write_lock_of_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db_with_write_lock_held_elsewhere(&dir, "");
+
+        let action = seed_link(&db, "l1", T_LOCAL);
+
+        assert_eq!(action, ImportAction::Inserted);
+        assert_eq!(db.export_links(None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_link_skips_link_that_another_connection_imports_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let insert = format!(
+            "INSERT INTO links (id, source_id, target_id, relation, created_at) \
+             VALUES ('l1', 'source', 'target', 'related_to', '{T_LOCAL}')"
+        );
+        let db = db_with_write_lock_held_elsewhere(&dir, &insert);
+
+        let action = seed_link(&db, "l1", T_LOCAL);
+
+        assert_eq!(action, ImportAction::Skipped);
+        assert!(db.conn().is_autocommit(), "a transaction is still open");
+        assert_eq!(db.export_links(None).unwrap().len(), 1);
+        assert!(db.export_tombstones(36500).unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_link_skips_without_waiting_for_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        seed_memory(&db, "source", T_CREATED, None);
+        seed_memory(&db, "target", T_CREATED, None);
+        seed_link(&db, "l1", T_LOCAL);
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        // (id, source, target)
+        let cases = [
+            ("l1", "source", "target"),
+            ("l2", "missing", "target"),
+            ("l3", "source", "missing"),
+        ];
+        for (id, source, target) in cases {
+            let action = db
+                .import_link(&Link {
+                    id: id.into(),
+                    source_id: source.into(),
+                    target_id: target.into(),
+                    relation: "related_to".into(),
+                    created_at: T_NEWER.into(),
+                    content: None,
+                })
+                .unwrap();
+            assert_eq!(action, ImportAction::Skipped, "{id}");
+            assert!(db.conn().is_autocommit(), "{id} left a transaction open");
+        }
+        assert_eq!(db.export_links(None).unwrap().len(), 1);
+        assert!(db.export_tombstones(36500).unwrap().is_empty());
     }
 
     #[test]

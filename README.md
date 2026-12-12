@@ -157,6 +157,8 @@ erinra sync [OPTIONS]
 |--------|-------------|
 | `--force` | Run even if sync is not enabled in config |
 
+If a peer file cannot be opened or imported, `erinra sync` still imports the others, then exits with a non-zero status and an error that names each failed file.
+
 ### `reembed` -- Regenerate embeddings
 
 ```

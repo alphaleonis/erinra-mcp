@@ -147,34 +147,73 @@ pub fn list_peer_files(sync_dir: &Path, own_filename: &str) -> Result<Vec<std::p
     Ok(peers)
 }
 
-/// Import all peer exports (for restore_on_start). Returns combined stats.
+/// The result of importing every peer file in the sync directory.
+#[derive(Debug)]
+pub struct RestoreOutcome {
+    /// The combined counts of the files that imported completely.
+    pub stats: super::ImportStats,
+    pub failed: Vec<FailedPeer>,
+}
+
+impl RestoreOutcome {
+    /// Return an error that names every failed peer file, or `Ok` when none failed.
+    pub fn ensure_complete(&self) -> Result<()> {
+        if self.failed.is_empty() {
+            return Ok(());
+        }
+        let mut lines: Vec<String> = self
+            .failed
+            .iter()
+            .map(|f| format!("{}: {:#}", f.path.display(), f.error))
+            .collect();
+        // `read_dir` returns files in no fixed order.
+        lines.sort();
+        anyhow::bail!("failed to import peer files:\n  {}", lines.join("\n  "))
+    }
+}
+
+/// A peer file that could not be opened or imported.
+#[derive(Debug)]
+pub struct FailedPeer {
+    pub path: PathBuf,
+    pub error: anyhow::Error,
+}
+
+/// Import all peer exports, for restore_on_start and `erinra sync`.
+///
+/// A peer file that cannot be opened or imported is logged and skipped, and the outcome names it.
+///
+/// # Errors
+///
+/// Fails when the sync directory cannot be read.
 pub fn restore_from_peers(
     db: &Database,
     embedder: &dyn Embedder,
     sync_dir: &Path,
     own_filename: &str,
-) -> Result<super::ImportStats> {
-    use anyhow::Context;
-
-    let peers = list_peer_files(sync_dir, own_filename)?;
+) -> Result<RestoreOutcome> {
     let mut combined = super::ImportStats::default();
+    let mut failed = Vec::new();
 
-    for peer_path in &peers {
-        let file = std::fs::File::open(peer_path)
-            .with_context(|| format!("failed to open peer export: {}", peer_path.display()))?;
-
-        let stats = import_from_file(db, embedder, file)?;
-
-        combined.memories_inserted += stats.memories_inserted;
-        combined.memories_updated += stats.memories_updated;
-        combined.memories_skipped += stats.memories_skipped;
-        combined.links_inserted += stats.links_inserted;
-        combined.links_skipped += stats.links_skipped;
-        combined.tombstones_applied += stats.tombstones_applied;
-        combined.tombstones_skipped += stats.tombstones_skipped;
+    for path in list_peer_files(sync_dir, own_filename)? {
+        match import_peer_file(db, embedder, &path) {
+            Ok(stats) => {
+                combined.memories_inserted += stats.memories_inserted;
+                combined.memories_updated += stats.memories_updated;
+                combined.memories_skipped += stats.memories_skipped;
+                combined.links_inserted += stats.links_inserted;
+                combined.links_skipped += stats.links_skipped;
+                combined.tombstones_applied += stats.tombstones_applied;
+                combined.tombstones_skipped += stats.tombstones_skipped;
+            }
+            Err(error) => failed.push(FailedPeer { path, error }),
+        }
     }
 
-    Ok(combined)
+    Ok(RestoreOutcome {
+        stats: combined,
+        failed,
+    })
 }
 
 /// Handle for the background sync task. Drop triggers shutdown.
@@ -389,7 +428,7 @@ impl SyncHandle {
 
                             if needs_import {
                                 let db = db.lock().expect("db mutex poisoned");
-                                import_peer_file(&db, embedder.as_ref(), &peer_path);
+                                let _ = import_peer_file(&db, embedder.as_ref(), &peer_path);
                             }
                         }
                     }
@@ -472,7 +511,7 @@ impl SyncHandle {
 
                         let db = db.lock().expect("db mutex poisoned");
                         for peer_path in peers {
-                            import_peer_file(&db, embedder.as_ref(), &peer_path);
+                            let _ = import_peer_file(&db, embedder.as_ref(), &peer_path);
                         }
                     }
                     _ = shutdown_rx.recv() => {
@@ -510,17 +549,19 @@ fn import_from_file(
     }
 }
 
-/// Import a single peer export file, logging the result.
-fn import_peer_file(db: &Database, embedder: &dyn Embedder, peer_path: &Path) {
-    let file = match std::fs::File::open(peer_path) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::error!("failed to open peer file {}: {e}", peer_path.display());
-            return;
-        }
-    };
+/// Import a single peer export file. It logs the result, so callers do not log a failure again.
+fn import_peer_file(
+    db: &Database,
+    embedder: &dyn Embedder,
+    peer_path: &Path,
+) -> Result<super::ImportStats> {
+    use anyhow::Context;
 
-    match import_from_file(db, embedder, file) {
+    let result = std::fs::File::open(peer_path)
+        .context("failed to open file")
+        .and_then(|file| import_from_file(db, embedder, file));
+
+    match &result {
         Ok(stats) => {
             tracing::info!(
                 peer = %peer_path.display(),
@@ -534,6 +575,7 @@ fn import_peer_file(db: &Database, embedder: &dyn Embedder, peer_path: &Path) {
             tracing::error!("failed to import {}: {e:#}", peer_path.display());
         }
     }
+    result
 }
 
 /// Detect platform: returns "wsl" under WSL, otherwise falls back to OS.
@@ -737,12 +779,75 @@ mod tests {
 
         // Machine C (our machine): fresh DB, restore from peers
         let db_c = test_db();
-        let stats = restore_from_peers(&db_c, &emb, sync_dir, "machine-c.jsonl").unwrap();
+        let outcome = restore_from_peers(&db_c, &emb, sync_dir, "machine-c.jsonl").unwrap();
 
         assert_eq!(
-            stats.memories_inserted, 2,
+            outcome.stats.memories_inserted, 2,
             "should import both peers' memories"
         );
+        assert!(outcome.failed.is_empty());
+    }
+
+    #[test]
+    fn failed_peer_does_not_stop_import_of_other_peers() {
+        let emb = mock_embedder();
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path();
+        let opts = ExportOptions::default();
+        for name in ["a.jsonl", "c.jsonl"] {
+            let peer = test_db();
+            store_test_memory(&peer, name);
+            atomic_export(&peer, &sync_dir.join(name), &opts).unwrap();
+        }
+        let damaged = sync_dir.join("b.jsonl");
+        std::fs::write(&damaged, "{\"type\":\"memo").unwrap();
+
+        let db = test_db();
+        let outcome = restore_from_peers(&db, &emb, sync_dir, "own.jsonl").unwrap();
+
+        assert_eq!(outcome.stats.memories_inserted, 2);
+        assert_eq!(db.count_active_memories().unwrap(), 2);
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].path, damaged);
+        let error = format!("{:#}", outcome.failed[0].error);
+        assert!(error.contains("invalid JSON on line 1"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_peer_that_cannot_be_opened_is_named_in_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let dangling = dir.path().join("dangling.jsonl");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &dangling).unwrap();
+
+        let outcome =
+            restore_from_peers(&test_db(), &mock_embedder(), dir.path(), "own.jsonl").unwrap();
+
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].path, dangling);
+    }
+
+    #[test]
+    fn failed_peer_makes_sync_result_an_error_naming_the_file() {
+        let failed = |name: &str, error: &'static str| FailedPeer {
+            path: Path::new("sync").join(name),
+            error: anyhow::anyhow!(error).context("outer"),
+        };
+        let mut outcome = RestoreOutcome {
+            stats: crate::sync::ImportStats::default(),
+            failed: vec![],
+        };
+        assert!(outcome.ensure_complete().is_ok());
+
+        outcome.failed = vec![failed("b.jsonl", "cause b"), failed("a.jsonl", "cause a")];
+        let message = format!("{:#}", outcome.ensure_complete().unwrap_err());
+        for expected in ["a.jsonl: outer: cause a", "b.jsonl: outer: cause b"] {
+            assert!(message.contains(expected), "{message}");
+        }
+
+        outcome.failed.reverse();
+        let reversed = format!("{:#}", outcome.ensure_complete().unwrap_err());
+        assert_eq!(message, reversed);
     }
 
     // ── list_peer_files tests ──────────────────────────────────────────
