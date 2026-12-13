@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::config::SyncConfig;
+use crate::config::{SyncConfig, SyncFormat};
 use crate::db::Database;
 use crate::embedding::Embedder;
 use crate::sync::ExportOptions;
@@ -53,7 +53,7 @@ pub fn resolve_filename(template: &str) -> String {
 }
 
 /// Return the name of this machine's own export file in the sync directory.
-fn export_filename(config: &SyncConfig) -> String {
+pub fn export_filename(config: &SyncConfig) -> String {
     format!("{}.{}", resolve_filename(&config.filename), config.format)
 }
 
@@ -111,6 +111,35 @@ pub fn write_atomic_if_changed(export_path: &Path, new_bytes: &[u8]) -> Result<b
     })?;
 
     Ok(true)
+}
+
+/// Write serialized records to an export file if its content changed, and return whether it did.
+///
+/// It compresses the records for the `.gz` formats. Call it without the database lock, because
+/// compression and the write take time.
+pub fn write_export(export_path: &Path, format: &SyncFormat, records: Vec<u8>) -> Result<bool> {
+    use anyhow::Context;
+
+    let bytes = if format.is_gzip() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &records)
+            .and_then(|()| gz.finish())
+            .context("failed to compress export")?
+    } else {
+        records
+    };
+    write_atomic_if_changed(export_path, &bytes)
+}
+
+/// Export the database to this machine's own file in the sync directory.
+fn export_to_sync_dir(db: &Mutex<Database>, config: &SyncConfig) -> Result<()> {
+    let records = {
+        let db = db.lock().expect("db mutex poisoned");
+        export_to_bytes(&db, &ExportOptions::default())?
+    };
+    let export_path = config.sync_dir.join(export_filename(config));
+    write_export(&export_path, &config.format, records)?;
+    Ok(())
 }
 
 /// Atomic export: serialize DB to bytes, then write atomically if changed.
@@ -355,31 +384,17 @@ impl SyncHandle {
 
         let export_filename = export_filename(&config);
         let sync_dir = config.sync_dir.clone();
-        let export_path = sync_dir.join(&export_filename);
 
         // -- Export task --
         let export_db = db.clone();
+        let export_config = config.clone();
         let export_interval = config.export_interval;
-        let export_path_clone = export_path.clone();
         let mut export_shutdown_rx = shutdown_tx.subscribe();
 
         let export_handle = tokio::spawn(async move {
-            let opts = ExportOptions::default();
-
-            // Immediate first export: serialize under lock, write outside lock
-            {
-                let bytes_result = {
-                    let db = export_db.lock().expect("db mutex poisoned");
-                    export_to_bytes(&db, &opts)
-                };
-                match bytes_result {
-                    Ok(bytes) => {
-                        if let Err(e) = write_atomic_if_changed(&export_path_clone, &bytes) {
-                            tracing::error!("sync export failed: {e:#}");
-                        }
-                    }
-                    Err(e) => tracing::error!("sync export failed: {e:#}"),
-                }
+            // Immediate first export
+            if let Err(e) = export_to_sync_dir(&export_db, &export_config) {
+                tracing::error!("sync export failed: {e:#}");
             }
 
             // Periodic export loop
@@ -391,17 +406,8 @@ impl SyncHandle {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let bytes_result = {
-                            let db = export_db.lock().expect("db mutex poisoned");
-                            export_to_bytes(&db, &opts)
-                        };
-                        match bytes_result {
-                            Ok(bytes) => {
-                                if let Err(e) = write_atomic_if_changed(&export_path_clone, &bytes) {
-                                    tracing::error!("sync export failed: {e:#}");
-                                }
-                            }
-                            Err(e) => tracing::error!("sync export failed: {e:#}"),
+                        if let Err(e) = export_to_sync_dir(&export_db, &export_config) {
+                            tracing::error!("sync export failed: {e:#}");
                         }
                     }
                     _ = export_shutdown_rx.recv() => {
@@ -471,23 +477,11 @@ impl SyncHandle {
             let _ = handle.await;
         }
 
-        // Final export if configured (best-effort): serialize under lock, write outside lock
-        if self.config.export_on_exit {
-            let filename = resolve_filename(&self.config.filename);
-            let export_filename = format!("{}.{}", filename, self.config.format);
-            let export_path = self.config.sync_dir.join(&export_filename);
-            let opts = ExportOptions::default();
-            let result = (|| -> Result<()> {
-                let bytes = {
-                    let db = self.db.lock().expect("db mutex poisoned");
-                    export_to_bytes(&db, &opts)?
-                };
-                write_atomic_if_changed(&export_path, &bytes)?;
-                Ok(())
-            })();
-            if let Err(e) = result {
-                tracing::warn!("export_on_exit failed: {e:#}");
-            }
+        // Final export if configured (best-effort)
+        if self.config.export_on_exit
+            && let Err(e) = export_to_sync_dir(&self.db, &self.config)
+        {
+            tracing::warn!("export_on_exit failed: {e:#}");
         }
 
         Ok(())
@@ -1100,6 +1094,132 @@ mod tests {
         assert!(contents.contains("periodic memory"));
 
         handle.shutdown().await.unwrap();
+    }
+
+    const GZIP_FORMATS: [SyncFormat; 2] = [SyncFormat::JsonlGz, SyncFormat::JsonGz];
+
+    /// Start background sync for a database with one memory, and wait until the startup export ran.
+    async fn start_sync_with_memory(
+        config: &SyncConfig,
+        content: &str,
+    ) -> (SyncHandle, Arc<Mutex<Database>>) {
+        let db = test_db();
+        store_test_memory(&db, content);
+        let db = Arc::new(Mutex::new(db));
+        let handle = SyncHandle::start(
+            db.clone(),
+            Arc::new(mock_embedder()),
+            config.clone(),
+            PeerFailures::default(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (handle, db)
+    }
+
+    fn read_gzip(path: &Path) -> String {
+        let file = std::fs::File::open(path).unwrap();
+        std::io::read_to_string(flate2::read::GzDecoder::new(file))
+            .unwrap_or_else(|e| panic!("{} should be gzip: {e}", path.display()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compressed_export_at_startup() {
+        for format in GZIP_FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_sync_config(dir.path());
+            config.format = format;
+
+            let (handle, _db) = start_sync_with_memory(&config, "startup memory").await;
+
+            let exported = read_gzip(&dir.path().join(export_filename(&config)));
+            assert!(exported.contains("startup memory"), "{exported}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compressed_export_after_interval() {
+        for format in GZIP_FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_sync_config(dir.path());
+            config.format = format;
+            config.export_interval = 5;
+
+            let (handle, db) = start_sync_with_memory(&config, "startup memory").await;
+            store_test_memory(&db.lock().unwrap(), "periodic memory");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+
+            let exported = read_gzip(&dir.path().join(export_filename(&config)));
+            assert!(exported.contains("periodic memory"), "{exported}");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compressed_export_on_exit() {
+        for format in GZIP_FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_sync_config(dir.path());
+            config.format = format;
+            config.export_on_exit = true;
+
+            let (handle, db) = start_sync_with_memory(&config, "startup memory").await;
+            store_test_memory(&db.lock().unwrap(), "exit memory");
+            handle.shutdown().await.unwrap();
+
+            let exported = read_gzip(&dir.path().join(export_filename(&config)));
+            assert!(exported.contains("exit memory"), "{exported}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compressed_export_of_same_data_leaves_file_untouched() {
+        for format in GZIP_FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_sync_config(dir.path());
+            config.format = format;
+            config.export_interval = 5;
+            let export_path = dir.path().join(export_filename(&config));
+
+            let (handle, db) = start_sync_with_memory(&config, "memory").await;
+            let written = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+            set_modified(&export_path, written);
+
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert_eq!(modified_time(&export_path), Some(written), "after interval");
+
+            // `erinra sync` writes the same file through the same function.
+            let records = export_to_bytes(&db.lock().unwrap(), &ExportOptions::default()).unwrap();
+            assert!(!write_export(&export_path, &config.format, records).unwrap());
+            assert_eq!(modified_time(&export_path), Some(written), "after sync");
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_export_for_formats_without_gz() {
+        for format in [SyncFormat::Jsonl, SyncFormat::Json] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = test_sync_config(dir.path());
+            config.format = format;
+            config.export_interval = 5;
+            config.export_on_exit = true;
+            let export_path = dir.path().join(export_filename(&config));
+            let read_export = || std::fs::read_to_string(&export_path).unwrap();
+
+            let (handle, db) = start_sync_with_memory(&config, "startup memory").await;
+            assert!(read_export().contains("startup memory"));
+
+            store_test_memory(&db.lock().unwrap(), "periodic memory");
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            assert!(read_export().contains("periodic memory"));
+
+            store_test_memory(&db.lock().unwrap(), "exit memory");
+            handle.shutdown().await.unwrap();
+            assert!(read_export().contains("exit memory"));
+        }
     }
 
     #[tokio::test]

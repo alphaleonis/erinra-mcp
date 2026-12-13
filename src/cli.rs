@@ -419,21 +419,10 @@ pub async fn run_sync(data_dir: &Path, config: &config::Config, force: bool) -> 
     })?;
 
     // Export local memories.
-    let filename = sync::background::resolve_filename(&config.sync.filename);
-    let export_filename = format!("{}.{}", filename, config.sync.format);
+    let export_filename = sync::background::export_filename(&config.sync);
     let export_path = config.sync.sync_dir.join(&export_filename);
-
-    // Serialize to bytes, optionally gzip, then write only if content changed.
-    let raw_bytes = sync::background::export_to_bytes(&db, &sync::ExportOptions::default())?;
-    let export_bytes = if config.sync.format.to_string().ends_with(".gz") {
-        use flate2::write::GzEncoder;
-        let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        std::io::Write::write_all(&mut gz, &raw_bytes)?;
-        gz.finish().context("failed to finalize gzip")?
-    } else {
-        raw_bytes
-    };
-    let changed = sync::background::write_atomic_if_changed(&export_path, &export_bytes)?;
+    let records = sync::background::export_to_bytes(&db, &sync::ExportOptions::default())?;
+    let changed = sync::background::write_export(&export_path, &config.sync.format, records)?;
     if changed {
         eprintln!("Exported to {}", export_path.display());
     } else {
@@ -922,7 +911,7 @@ pub async fn run_daemon(
 }
 
 /// Initialize tracing subscriber with stderr output and optional file logging, then log the
-/// config's warning about settings without effect.
+/// config's warnings about settings without effect and a deprecated sync format.
 pub fn init_tracing(config: &config::Config) -> Result<()> {
     use tracing_subscriber::prelude::*;
 
@@ -957,6 +946,9 @@ pub fn init_tracing(config: &config::Config) -> Result<()> {
     }
 
     if let Some(warning) = config.ignored_settings_warning() {
+        tracing::warn!("{warning}");
+    }
+    if let Some(warning) = config.deprecated_format_warning() {
         tracing::warn!("{warning}");
     }
 

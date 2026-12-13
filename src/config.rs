@@ -144,6 +144,16 @@ pub enum SyncFormat {
     JsonGz,
 }
 
+impl SyncFormat {
+    /// Whether files in this format are compressed with gzip.
+    pub fn is_gzip(&self) -> bool {
+        match self {
+            SyncFormat::JsonlGz | SyncFormat::JsonGz => true,
+            SyncFormat::Jsonl | SyncFormat::Json => false,
+        }
+    }
+}
+
 impl std::fmt::Display for SyncFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -178,7 +188,8 @@ pub struct SyncConfig {
     pub sync_dir: PathBuf,
     /// Template for export filename (supports {hostname}, {os}, {platform}, {distro}, {user}).
     pub filename: String,
-    /// Export format: jsonl, jsonl.gz, json, json.gz.
+    /// Export format: jsonl or jsonl.gz. The deprecated json and json.gz write the same content
+    /// under another file extension.
     pub format: SyncFormat,
     /// Seconds between exports (first export fires immediately).
     pub export_interval: u64,
@@ -310,6 +321,23 @@ impl Config {
         Some(format!(
             "{} {verb} no effect and can be removed",
             self.ignored_settings.join(" and ")
+        ))
+    }
+
+    /// Returns a warning that names the replacement for a deprecated sync format, or None when the
+    /// format is not deprecated.
+    ///
+    /// Log it once tracing is set up, which is after the config is loaded.
+    pub fn deprecated_format_warning(&self) -> Option<String> {
+        let format = &self.sync.format;
+        let replacement = match format {
+            SyncFormat::Json => SyncFormat::Jsonl,
+            SyncFormat::JsonGz => SyncFormat::JsonlGz,
+            SyncFormat::Jsonl | SyncFormat::JsonlGz => return None,
+        };
+        Some(format!(
+            "the sync format \"{format}\" is deprecated; use \"{replacement}\", which has the same \
+             content"
         ))
     }
 
@@ -1493,6 +1521,60 @@ threshold = 0.1
         let template = Config::default_config_toml();
         assert!(!template.contains("retention"), "{template}");
         assert_eq!(retention_warning(&template, None), None);
+    }
+
+    /// Load a config file with these contents and this format variable, and return the config's
+    /// warning about a deprecated format.
+    fn format_warning(toml: &str, env: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), toml).unwrap();
+        let get_var = |key: &str| {
+            env.filter(|_| key == "ERINRA_SYNC_FORMAT")
+                .map(String::from)
+        };
+        let config = Config::load_from(dir.path(), get_var, None)
+            .unwrap_or_else(|e| panic!("{toml:?} with {env:?} should load: {e:#}"));
+        config.deprecated_format_warning()
+    }
+
+    const JSON_WARNING: &str =
+        "the sync format \"json\" is deprecated; use \"jsonl\", which has the same content";
+    const JSON_GZ_WARNING: &str =
+        "the sync format \"json.gz\" is deprecated; use \"jsonl.gz\", which has the same content";
+
+    #[test]
+    fn deprecated_format_in_file_gives_warning_that_names_replacement() {
+        for (format, warning) in [("json", JSON_WARNING), ("json.gz", JSON_GZ_WARNING)] {
+            let toml = format!("[sync]\nformat = \"{format}\"\n");
+            assert_eq!(format_warning(&toml, None).as_deref(), Some(warning));
+        }
+    }
+
+    #[test]
+    fn deprecated_format_in_env_gives_warning_that_names_replacement() {
+        for (format, warning) in [("json", JSON_WARNING), ("json.gz", JSON_GZ_WARNING)] {
+            assert_eq!(format_warning("", Some(format)).as_deref(), Some(warning));
+        }
+    }
+
+    #[test]
+    fn deprecated_format_warning_follows_env_over_file() {
+        let json = "[sync]\nformat = \"json\"\n";
+        assert_eq!(format_warning(json, Some("jsonl")), None);
+        assert_eq!(
+            format_warning(json, Some("json.gz")).as_deref(),
+            Some(JSON_GZ_WARNING)
+        );
+    }
+
+    #[test]
+    fn deprecated_format_warning_is_absent_for_other_formats_and_default() {
+        assert_eq!(format_warning("", None), None);
+        for format in ["jsonl", "jsonl.gz"] {
+            let toml = format!("[sync]\nformat = \"{format}\"\n");
+            assert_eq!(format_warning(&toml, None), None, "{format} in file");
+            assert_eq!(format_warning("", Some(format)), None, "{format} in env");
+        }
     }
 
     #[test]

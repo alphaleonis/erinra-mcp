@@ -291,7 +291,7 @@ bind = "127.0.0.1"                   # Bind address
 enabled = false                      # Enable background sync in serve mode
 sync_dir = "~/.erinra/sync"         # Directory for sync exports/imports
 filename = "{hostname}"              # Export filename template
-format = "jsonl.gz"                  # Export format: jsonl, jsonl.gz, json, json.gz
+format = "jsonl.gz"                  # Export format: jsonl or jsonl.gz
 export_interval = 900                # Seconds between periodic exports
 poll_interval = 0                    # 0 = filesystem watching, >0 = polling interval (seconds)
 restore_on_start = false             # Import peer exports before MCP server starts
@@ -321,6 +321,8 @@ The `filename` template supports the following placeholders:
 
 Placeholders can be combined (e.g. `{hostname}-{os}`). The resolved filename is sanitized to remove characters unsafe for filenames. The format extension (e.g. `.jsonl.gz`) is appended automatically.
 
+The formats `json` and `json.gz` are deprecated: they still work, but write the same content as `jsonl` and `jsonl.gz` under another file extension. Erinra logs a warning at startup when one is set.
+
 ## Multi-Machine Sync
 
 Erinra supports syncing memories between machines via a shared folder (e.g., Syncthing).
@@ -337,6 +339,8 @@ Erinra supports syncing memories between machines via a shared folder (e.g., Syn
 2. **Share the sync directory** between machines using Syncthing, Dropbox, or similar.
 
 3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). When two machines hold the same link (same source, target and relation), the newest one is kept on every machine, and a deleted link does not come back over the link that replaced it. Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
+
+When you change `sync.format` on a machine, it exports to a new file with the new extension. Its old file stays in the sync directory, and you can delete it.
 
 ## Shared Daemon
 
