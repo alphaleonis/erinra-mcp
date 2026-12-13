@@ -130,44 +130,24 @@ pub async fn serve(
     let reranker = load_reranker(&config.reranker, data_dir).await?;
 
     // restore_on_start: import peer exports before MCP server starts
-    if config.sync.enabled && config.sync.restore_on_start {
-        if config.sync.sync_dir.exists() {
-            let filename = sync::background::resolve_filename(&config.sync.filename);
-            let own_filename = format!("{}.{}", filename, config.sync.format);
-            let db_lock = db.lock().expect("db mutex poisoned");
-            match sync::background::restore_from_peers(
-                &db_lock,
-                embedder.as_ref(),
-                &config.sync.sync_dir,
-                &own_filename,
-            ) {
-                Ok(outcome) => {
-                    tracing::info!(
-                        inserted = outcome.stats.memories_inserted,
-                        updated = outcome.stats.memories_updated,
-                        failed_files = outcome.failed.len(),
-                        "restore_on_start complete"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("restore_on_start failed: {e:#}");
-                }
-            }
-            drop(db_lock);
-        } else {
-            tracing::debug!(
-                sync_dir = %config.sync.sync_dir.display(),
-                "restore_on_start skipped: sync directory does not exist yet"
-            );
-        }
-    }
+    let sync_failures = if config.sync.enabled && config.sync.restore_on_start {
+        let db_lock = db.lock().expect("db mutex poisoned");
+        sync::background::restore_on_start(&db_lock, embedder.as_ref(), &config.sync)
+    } else {
+        sync::background::PeerFailures::default()
+    };
 
     // Start background sync (only if sync is enabled)
     let sync_handle = if config.sync.enabled {
         Some(
-            sync::background::SyncHandle::start(db.clone(), embedder.clone(), config.sync.clone())
-                .await
-                .context("failed to start background sync")?,
+            sync::background::SyncHandle::start(
+                db.clone(),
+                embedder.clone(),
+                config.sync.clone(),
+                sync_failures,
+            )
+            .await
+            .context("failed to start background sync")?,
         )
     } else {
         tracing::debug!("background sync disabled");

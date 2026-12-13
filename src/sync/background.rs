@@ -1,17 +1,24 @@
 //! Background sync: periodic export, filesystem watching/polling for import,
 //! restore_on_start, export_on_exit, and graceful shutdown integration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::config::SyncConfig;
 use crate::db::Database;
 use crate::embedding::Embedder;
 use crate::sync::ExportOptions;
+
+/// The time between two retries of failed imports when watching, and between two polls when the
+/// watcher cannot start.
+const RETRY_INTERVAL_SECS: u64 = 60;
 
 /// Resolve filename template: replaces {hostname}, {os}, {platform}, {distro}, {user}
 /// with system values. Sanitizes result for safe filenames.
@@ -43,6 +50,11 @@ pub fn resolve_filename(template: &str) -> String {
     }
 
     sanitize_filename(&result)
+}
+
+/// Return the name of this machine's own export file in the sync directory.
+fn export_filename(config: &SyncConfig) -> String {
+    format!("{}.{}", resolve_filename(&config.filename), config.format)
 }
 
 /// Replace characters that are unsafe for filenames across all platforms.
@@ -179,6 +191,68 @@ pub struct FailedPeer {
     pub error: anyhow::Error,
 }
 
+/// The sync failures that remain unresolved, each with what was last logged for it.
+#[derive(Debug, Default, Clone)]
+pub struct PeerFailures {
+    files: HashMap<PathBuf, FileFailure>,
+    /// The message of the last failure to list the sync directory, or `None` after a success.
+    listing: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FileFailure {
+    /// The file's modification time before the import, or `None` when it could not be read.
+    modified: Option<SystemTime>,
+    message: String,
+}
+
+impl PeerFailures {
+    /// Record a failed import, and return whether to log it as an error.
+    ///
+    /// A failure with the modification time and message of the file's last failure is a repeat.
+    fn record_file(
+        &mut self,
+        path: &Path,
+        modified: Option<SystemTime>,
+        error: &anyhow::Error,
+    ) -> bool {
+        let failure = FileFailure {
+            modified,
+            message: format!("{error:#}"),
+        };
+        if self.files.get(path) == Some(&failure) {
+            return false;
+        }
+        self.files.insert(path.to_path_buf(), failure);
+        true
+    }
+
+    /// List the peer files, or log the failure and return `None` when that fails.
+    ///
+    /// A success drops the failures of files that are no longer in the sync directory.
+    fn list_peers(&mut self, sync_dir: &Path, own_filename: &str) -> Option<Vec<PathBuf>> {
+        match list_peer_files(sync_dir, own_filename) {
+            Ok(peers) => {
+                self.listing = None;
+                self.files.retain(|path, _| peers.contains(path));
+                Some(peers)
+            }
+            Err(e) => {
+                let message = format!("failed to list peer files: {e:#}");
+                log_failure(self.listing.as_ref() != Some(&message), &message);
+                self.listing = Some(message);
+                None
+            }
+        }
+    }
+
+    /// Return when to retry the failures, or `None` when nothing failed.
+    fn next_retry(&self) -> Option<Instant> {
+        let failed = self.listing.is_some() || !self.files.is_empty();
+        failed.then(|| Instant::now() + Duration::from_secs(RETRY_INTERVAL_SECS))
+    }
+}
+
 /// Import all peer exports.
 ///
 /// A peer file that cannot be opened or imported is logged and skipped, and the outcome names it.
@@ -192,11 +266,52 @@ pub fn restore_from_peers(
     sync_dir: &Path,
     own_filename: &str,
 ) -> Result<RestoreOutcome> {
+    let peers = list_peer_files(sync_dir, own_filename)?;
+    let failures = &mut PeerFailures::default();
+    Ok(import_peer_files(db, embedder, peers, failures))
+}
+
+/// Import all peer exports before background sync starts, and return what it has to retry.
+///
+/// It does nothing when the sync directory does not exist. Failures are logged.
+pub fn restore_on_start(
+    db: &Database,
+    embedder: &dyn Embedder,
+    config: &SyncConfig,
+) -> PeerFailures {
+    let mut failures = PeerFailures::default();
+    if !config.sync_dir.exists() {
+        tracing::debug!(
+            sync_dir = %config.sync_dir.display(),
+            "restore_on_start skipped: sync directory does not exist yet"
+        );
+        return failures;
+    }
+
+    if let Some(peers) = failures.list_peers(&config.sync_dir, &export_filename(config)) {
+        let outcome = import_peer_files(db, embedder, peers, &mut failures);
+        tracing::info!(
+            inserted = outcome.stats.memories_inserted,
+            updated = outcome.stats.memories_updated,
+            failed_files = outcome.failed.len(),
+            "restore_on_start complete"
+        );
+    }
+    failures
+}
+
+/// Import the given peer files, and update `failures` with the result of each.
+fn import_peer_files(
+    db: &Database,
+    embedder: &dyn Embedder,
+    peers: Vec<PathBuf>,
+    failures: &mut PeerFailures,
+) -> RestoreOutcome {
     let mut combined = super::ImportStats::default();
     let mut failed = Vec::new();
 
-    for path in list_peer_files(sync_dir, own_filename)? {
-        match import_peer_file(db, embedder, &path) {
+    for path in peers {
+        match import_peer_file(db, embedder, &path, modified_time(&path), failures) {
             Ok(stats) => {
                 combined.memories_inserted += stats.memories_inserted;
                 combined.memories_updated += stats.memories_updated;
@@ -210,10 +325,10 @@ pub fn restore_from_peers(
         }
     }
 
-    Ok(RestoreOutcome {
+    RestoreOutcome {
         stats: combined,
         failed,
-    })
+    }
 }
 
 /// Handle for the background sync task. Drop triggers shutdown.
@@ -228,15 +343,17 @@ pub struct SyncHandle {
 impl SyncHandle {
     /// Start background sync (periodic export + watcher/poller for import).
     /// First export fires immediately.
+    ///
+    /// `failures` holds what [`restore_on_start`] could not import, so that it is retried.
     pub async fn start(
         db: Arc<Mutex<Database>>,
         embedder: Arc<dyn Embedder>,
         config: SyncConfig,
+        failures: PeerFailures,
     ) -> Result<Self> {
         let (shutdown_tx, _) = broadcast::channel(1);
 
-        let filename = resolve_filename(&config.filename);
-        let export_filename = format!("{}.{}", filename, config.format);
+        let export_filename = export_filename(&config);
         let sync_dir = config.sync_dir.clone();
         let export_path = sync_dir.join(&export_filename);
 
@@ -303,6 +420,7 @@ impl SyncHandle {
                 sync_dir.clone(),
                 export_filename.clone(),
                 config.poll_interval,
+                failures,
                 shutdown_tx.subscribe(),
             ))
         } else {
@@ -312,17 +430,21 @@ impl SyncHandle {
                 embedder.clone(),
                 sync_dir.clone(),
                 export_filename.clone(),
+                failures.clone(),
                 shutdown_tx.subscribe(),
             ) {
                 Ok(handle) => Some(handle),
                 Err(e) => {
-                    tracing::warn!("filesystem watcher failed, falling back to 60s polling: {e:#}");
+                    tracing::warn!(
+                        "filesystem watcher failed, falling back to {RETRY_INTERVAL_SECS}s polling: {e:#}"
+                    );
                     Some(Self::start_poll_import(
                         db.clone(),
                         embedder.clone(),
                         sync_dir.clone(),
                         export_filename.clone(),
-                        60,
+                        RETRY_INTERVAL_SECS,
+                        failures,
                         shutdown_tx.subscribe(),
                     ))
                 }
@@ -378,11 +500,11 @@ impl SyncHandle {
         sync_dir: PathBuf,
         own_filename: String,
         poll_interval: u64,
+        mut failures: PeerFailures,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> JoinHandle<()> {
-        let mtimes: Arc<
-            std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::SystemTime>>,
-        > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        // The modification time that each peer file had before its last successful import.
+        let mut imported: HashMap<PathBuf, SystemTime> = HashMap::new();
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(poll_interval));
@@ -390,38 +512,27 @@ impl SyncHandle {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        let peers = match list_peer_files(&sync_dir, &own_filename) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                tracing::error!("failed to list peer files: {e:#}");
+                        let peers = failures.list_peers(&sync_dir, &own_filename);
+                        for peer_path in peers.unwrap_or_default() {
+                            let modified = modified_time(&peer_path);
+                            if modified.is_some() && imported.get(&peer_path) == modified.as_ref() {
                                 continue;
                             }
-                        };
-
-                        for peer_path in peers {
-                            let mtime = match std::fs::metadata(&peer_path)
-                                .and_then(|m| m.modified())
-                            {
-                                Ok(t) => t,
-                                Err(_) => continue,
-                            };
-
-                            let needs_import = {
-                                let mut map = mtimes.lock().unwrap();
-                                match map.get(&peer_path) {
-                                    Some(prev) if *prev >= mtime => false,
-                                    _ => {
-                                        map.insert(peer_path.clone(), mtime);
-                                        true
-                                    }
-                                }
-                            };
-
-                            if needs_import {
-                                let db = db.lock().expect("db mutex poisoned");
-                                let _ = import_peer_file(&db, embedder.as_ref(), &peer_path);
+                            let db = db.lock().expect("db mutex poisoned");
+                            let result = import_peer_file(
+                                &db,
+                                embedder.as_ref(),
+                                &peer_path,
+                                modified,
+                                &mut failures,
+                            );
+                            if let (Ok(_), Some(modified)) = (result, modified) {
+                                imported.insert(peer_path, modified);
                             }
                         }
+                        // A poll that waits for a write lock holds the database mutex, so leave a
+                        // full interval in which other work can use it.
+                        interval.reset();
                     }
                     _ = shutdown_rx.recv() => {
                         break;
@@ -437,6 +548,7 @@ impl SyncHandle {
         embedder: Arc<dyn Embedder>,
         sync_dir: PathBuf,
         own_filename: String,
+        mut failures: PeerFailures,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<JoinHandle<()>> {
         use notify::Watcher;
@@ -462,7 +574,8 @@ impl SyncHandle {
         let handle = tokio::spawn(async move {
             // Keep watcher alive for the duration of this task
             let _watcher = watcher;
-            let mut debounce_timer: Option<tokio::time::Instant> = None;
+            let mut debounce_timer: Option<Instant> = None;
+            let mut retry_timer = failures.next_retry();
             let debounce_duration = std::time::Duration::from_secs(2);
 
             loop {
@@ -478,32 +591,27 @@ impl SyncHandle {
                         });
 
                         if is_peer {
-                            debounce_timer = Some(tokio::time::Instant::now() + debounce_duration);
+                            debounce_timer = Some(Instant::now() + debounce_duration);
                         }
                     }
-                    _ = async {
-                        if let Some(deadline) = debounce_timer {
-                            tokio::time::sleep_until(deadline).await;
-                        } else {
-                            // No timer set; sleep forever (effectively disabled)
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
+                    _ = sleep_until_set(debounce_timer) => {
                         debounce_timer = None;
 
-                        // Import all changed peer files
-                        let peers = match list_peer_files(&sync_dir, &own_filename) {
-                            Ok(p) => p,
-                            Err(e) => {
-                                tracing::error!("failed to list peer files: {e:#}");
-                                continue;
-                            }
-                        };
-
-                        let db = db.lock().expect("db mutex poisoned");
-                        for peer_path in peers {
-                            let _ = import_peer_file(&db, embedder.as_ref(), &peer_path);
+                        if let Some(peers) = failures.list_peers(&sync_dir, &own_filename) {
+                            let db = db.lock().expect("db mutex poisoned");
+                            import_peer_files(&db, embedder.as_ref(), peers, &mut failures);
                         }
+                        retry_timer = failures.next_retry();
+                    }
+                    _ = sleep_until_set(retry_timer) => {
+                        // After a failed listing, any file can hold changes that were not imported.
+                        let import_all = failures.listing.is_some();
+                        if let Some(mut peers) = failures.list_peers(&sync_dir, &own_filename) {
+                            peers.retain(|path| import_all || failures.files.contains_key(path));
+                            let db = db.lock().expect("db mutex poisoned");
+                            import_peer_files(&db, embedder.as_ref(), peers, &mut failures);
+                        }
+                        retry_timer = failures.next_retry();
                     }
                     _ = shutdown_rx.recv() => {
                         break;
@@ -513,6 +621,14 @@ impl SyncHandle {
         });
 
         Ok(handle)
+    }
+}
+
+/// Wait until the deadline, or forever when none is set.
+async fn sleep_until_set(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -540,11 +656,30 @@ fn import_from_file(
     }
 }
 
+/// Log a new failure as an error, and a repeat at debug level.
+fn log_failure(is_new: bool, message: &str) {
+    if is_new {
+        tracing::error!("{message}");
+    } else {
+        tracing::debug!("{message}");
+    }
+}
+
+/// Return the file's modification time, or `None` when it cannot be read.
+fn modified_time(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 /// Import a single peer export file. It logs the result, so callers do not log a failure again.
+///
+/// `modified` is the file's modification time from before this call, so that a change during the
+/// import counts as a change of the file.
 fn import_peer_file(
     db: &Database,
     embedder: &dyn Embedder,
     peer_path: &Path,
+    modified: Option<SystemTime>,
+    failures: &mut PeerFailures,
 ) -> Result<super::ImportStats> {
     use anyhow::Context;
 
@@ -554,6 +689,7 @@ fn import_peer_file(
 
     match &result {
         Ok(stats) => {
+            failures.files.remove(peer_path);
             tracing::info!(
                 peer = %peer_path.display(),
                 inserted = stats.memories_inserted,
@@ -563,7 +699,11 @@ fn import_peer_file(
             );
         }
         Err(e) => {
-            tracing::error!("failed to import {}: {e:#}", peer_path.display());
+            let is_new = failures.record_file(peer_path, modified, e);
+            log_failure(
+                is_new,
+                &format!("failed to import {}: {e:#}", peer_path.display()),
+            );
         }
     }
     result
@@ -902,7 +1042,9 @@ mod tests {
         let db = Arc::new(Mutex::new(db));
         let emb: Arc<dyn Embedder> = Arc::new(mock_embedder());
 
-        let handle = SyncHandle::start(db, emb, config).await.unwrap();
+        let handle = SyncHandle::start(db, emb, config, PeerFailures::default())
+            .await
+            .unwrap();
 
         // Give the background task a moment to run the immediate export
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -930,7 +1072,9 @@ mod tests {
         let db = Arc::new(Mutex::new(db));
         let emb: Arc<dyn Embedder> = Arc::new(mock_embedder());
 
-        let handle = SyncHandle::start(db.clone(), emb, config).await.unwrap();
+        let handle = SyncHandle::start(db.clone(), emb, config, PeerFailures::default())
+            .await
+            .unwrap();
 
         // Advance past first immediate export + yield
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -972,7 +1116,9 @@ mod tests {
         let db = Arc::new(Mutex::new(db));
         let emb: Arc<dyn Embedder> = Arc::new(mock_embedder());
 
-        let handle = SyncHandle::start(db.clone(), emb, config).await.unwrap();
+        let handle = SyncHandle::start(db.clone(), emb, config, PeerFailures::default())
+            .await
+            .unwrap();
 
         // Let the handle do its initial export
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -1099,9 +1245,14 @@ mod tests {
         assert!(!is_active(&offline, &id));
         let db = Arc::new(Mutex::new(offline));
 
-        let handle = SyncHandle::start(db.clone(), Arc::new(mock_embedder()), config)
-            .await
-            .unwrap();
+        let handle = SyncHandle::start(
+            db.clone(),
+            Arc::new(mock_embedder()),
+            config,
+            PeerFailures::default(),
+        )
+        .await
+        .unwrap();
 
         for _ in 0..100 {
             if is_active(&db.lock().unwrap(), &id) {
@@ -1110,6 +1261,478 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(is_active(&db.lock().unwrap(), &id));
+        handle.shutdown().await.unwrap();
+    }
+
+    // ── changed and failed peer file tests ───────────────────────────
+
+    /// A mock embedder that calls a hook for each document first, and fails when the hook does.
+    struct HookEmbedder<F>(F);
+
+    impl<F: Fn(&str) -> Result<()> + Send + Sync> Embedder for HookEmbedder<F> {
+        fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            texts.iter().try_for_each(|text| (self.0)(text))?;
+            mock_embedder().embed_documents(texts)
+        }
+
+        fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+            mock_embedder().embed_query(query)
+        }
+
+        fn dimensions(&self) -> u32 {
+            mock_embedder().dimensions()
+        }
+    }
+
+    /// Return an embedder whose first call for `content` fails.
+    fn fails_once_for(content: &'static str) -> Arc<dyn Embedder> {
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        Arc::new(HookEmbedder(move |text: &str| {
+            let fail = text == content && !failed.swap(true, std::sync::atomic::Ordering::SeqCst);
+            anyhow::ensure!(!fail, "embedding failed once");
+            Ok(())
+        }))
+    }
+
+    /// Write a peer file that holds one memory. The rename into place is the only event for it.
+    fn write_peer_file(path: &Path, content: &str) {
+        let peer = test_db();
+        store_test_memory(&peer, content);
+        atomic_export(&peer, path, &ExportOptions::default()).unwrap();
+    }
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    fn memory_contents(db: &Mutex<Database>) -> Vec<String> {
+        let db = db.lock().unwrap();
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT content FROM memories ORDER BY content")
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn damaged_peer_log_is_an_error_once_until_the_file_or_message_changes() {
+        let (peer, other) = (Path::new("peer.jsonl"), Path::new("other.jsonl"));
+        let at = |secs| Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+        let damaged = || anyhow::anyhow!("invalid JSON").context("import failed");
+        let locked = || anyhow::anyhow!("database is locked").context("import failed");
+        let mut failures = PeerFailures::default();
+
+        for (step, path, modified, error, is_error) in [
+            ("first failure", peer, at(20), damaged(), true),
+            ("repeat", peer, at(20), damaged(), false),
+            ("other file", other, at(20), damaged(), true),
+            ("file changed", peer, at(30), damaged(), true),
+            ("repeat after the change", peer, at(30), damaged(), false),
+            ("file with an older time", peer, at(10), damaged(), true),
+            ("other cause", peer, at(10), locked(), true),
+            ("repeat of the other cause", peer, at(10), locked(), false),
+            ("unreadable time", peer, None, locked(), true),
+            ("repeat of the unreadable time", peer, None, locked(), false),
+        ] {
+            assert_eq!(
+                failures.record_file(path, modified, &error),
+                is_error,
+                "{step}"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_peer_log_starts_over_after_a_successful_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer.jsonl");
+        let modified = Some(SystemTime::UNIX_EPOCH);
+        let (db, emb) = (test_db(), mock_embedder());
+        let mut failures = PeerFailures::default();
+
+        std::fs::write(&peer, "{\"type\":\"memo").unwrap();
+        let error = import_peer_file(&db, &emb, &peer, modified, &mut failures).unwrap_err();
+        assert!(
+            !failures.record_file(&peer, modified, &error),
+            "the import recorded its failure"
+        );
+
+        write_peer_file(&peer, "recovered");
+        import_peer_file(&db, &emb, &peer, modified, &mut failures).unwrap();
+        assert!(failures.record_file(&peer, modified, &error));
+    }
+
+    static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    struct LogWriter;
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            LOG.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Return the levels of the log lines that contain `text`, in order.
+    ///
+    /// The log holds the events of every test, so `text` must be unique to the caller. The log
+    /// starts at the first call, so make one before the events.
+    fn logged_levels(text: &str) -> Vec<String> {
+        static START: std::sync::Once = std::sync::Once::new();
+        START.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .without_time()
+                .with_writer(|| LogWriter)
+                .init();
+        });
+        let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
+        log.lines()
+            .filter(|line| line.contains(text))
+            .map(|line| line.split_whitespace().next().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn damaged_peer_log_has_one_error_per_version_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer.jsonl");
+        let text = format!("failed to import {}", peer.display());
+        assert!(logged_levels(&text).is_empty());
+        std::fs::write(&peer, "{\"type\":\"memo").unwrap();
+        let mut config = test_sync_config(dir.path());
+        config.poll_interval = 10;
+        let db = test_db();
+
+        let failures = restore_on_start(&db, &mock_embedder(), &config);
+        assert_eq!(logged_levels(&text), ["ERROR"]);
+        let db = Arc::new(Mutex::new(db));
+        let handle = SyncHandle::start(db, Arc::new(mock_embedder()), config, failures)
+            .await
+            .unwrap();
+        sleep_secs(15).await;
+        assert_eq!(logged_levels(&text), ["ERROR", "DEBUG", "DEBUG"]);
+
+        set_modified(&peer, SystemTime::UNIX_EPOCH);
+        sleep_secs(20).await;
+
+        assert_eq!(
+            logged_levels(&text),
+            ["ERROR", "DEBUG", "DEBUG", "ERROR", "DEBUG"]
+        );
+        handle.shutdown().await.unwrap();
+    }
+
+    fn delete_memories(db: &Mutex<Database>) {
+        let db = db.lock().unwrap();
+        db.conn().execute("DELETE FROM memories", []).unwrap();
+    }
+
+    async fn sleep_secs(secs: u64) {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_imports_changed_peer_with_older_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer.jsonl");
+        write_peer_file(&peer, "first");
+        let mut config = test_sync_config(dir.path());
+        config.poll_interval = 1;
+        let db = Arc::new(Mutex::new(test_db()));
+        let handle = SyncHandle::start(
+            db.clone(),
+            Arc::new(mock_embedder()),
+            config,
+            PeerFailures::default(),
+        )
+        .await
+        .unwrap();
+        sleep_secs(2).await;
+        assert_eq!(memory_contents(&db), ["first"]);
+
+        let older = SystemTime::now() - Duration::from_secs(3600);
+        write_peer_file(&peer, "second");
+        set_modified(&peer, older);
+        sleep_secs(2).await;
+
+        assert_eq!(memory_contents(&db), ["first", "second"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    /// Poll until `done` returns true. It waits in real time, because file events arrive in it.
+    async fn wait_until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    #[tokio::test]
+    async fn watching_retries_failed_peer_until_it_is_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Mutex::new(test_db()));
+        let config = test_sync_config(dir.path());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let embedder = HookEmbedder(move |_: &str| {
+            let call = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::ensure!(call >= 2, "embedding failed twice");
+            Ok(())
+        });
+        let calls = || calls.load(std::sync::atomic::Ordering::SeqCst);
+        let handle = SyncHandle::start(
+            db.clone(),
+            Arc::new(embedder),
+            config,
+            PeerFailures::default(),
+        )
+        .await
+        .unwrap();
+        write_peer_file(&dir.path().join("peer.jsonl"), "flaky");
+        wait_until("the file event led to an import", || calls() == 1).await;
+
+        tokio::time::pause();
+        sleep_secs(50).await;
+        assert_eq!(calls(), 1, "before the interval");
+        sleep_secs(20).await;
+        assert_eq!(calls(), 2, "after one interval");
+        assert!(memory_contents(&db).is_empty());
+        sleep_secs(60).await;
+
+        assert_eq!(memory_contents(&db), ["flaky"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watching_retries_failed_peer_from_restore_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        write_peer_file(&dir.path().join("a.jsonl"), "flaky");
+        write_peer_file(&dir.path().join("b.jsonl"), "imported at startup");
+        let db = Arc::new(Mutex::new(test_db()));
+        let config = test_sync_config(dir.path());
+        let embedder = fails_once_for("flaky");
+
+        let failures = restore_on_start(&db.lock().unwrap(), embedder.as_ref(), &config);
+        assert_eq!(memory_contents(&db), ["imported at startup"]);
+        // An import of every file would bring this memory back.
+        delete_memories(&db);
+        let handle = SyncHandle::start(db.clone(), embedder, config, failures)
+            .await
+            .unwrap();
+        sleep_secs(59).await;
+        assert!(memory_contents(&db).is_empty(), "before the interval");
+        sleep_secs(2).await;
+
+        assert_eq!(memory_contents(&db), ["flaky"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watching_retries_failed_listing_from_restore_on_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path().join("sync");
+        std::fs::write(&sync_dir, "not a directory").unwrap();
+        let db = Arc::new(Mutex::new(test_db()));
+        let emb: Arc<dyn Embedder> = Arc::new(mock_embedder());
+        let config = test_sync_config(&sync_dir);
+
+        let failures = restore_on_start(&db.lock().unwrap(), emb.as_ref(), &config);
+        std::fs::remove_file(&sync_dir).unwrap();
+        write_peer_file(&sync_dir.join("peer.jsonl"), "from peer");
+        let handle = SyncHandle::start(db.clone(), emb, config, failures)
+            .await
+            .unwrap();
+        sleep_secs(59).await;
+        assert!(memory_contents(&db).is_empty(), "before the interval");
+        sleep_secs(2).await;
+
+        assert_eq!(memory_contents(&db), ["from peer"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    /// The sync directory is a symlink, so the test can break and restore its path without another
+    /// file event in the watched directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watching_retries_failed_listing_after_a_file_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, sync_dir) = (dir.path().join("target"), dir.path().join("sync"));
+        std::fs::create_dir(&target).unwrap();
+        let link = || std::os::unix::fs::symlink(&target, &sync_dir).unwrap();
+        link();
+        let text = format!("failed to read sync directory: {}", sync_dir.display());
+        assert!(logged_levels(&text).is_empty());
+        let db = Arc::new(Mutex::new(test_db()));
+        let (emb, config) = (Arc::new(mock_embedder()), test_sync_config(&sync_dir));
+        let handle = SyncHandle::start(db.clone(), emb, config, PeerFailures::default())
+            .await
+            .unwrap();
+
+        // An export into the broken path would create a directory there.
+        let own_file = target.join("test-machine.jsonl");
+        wait_until("the first export is written", || own_file.exists()).await;
+
+        write_peer_file(&target.join("peer.jsonl"), "from peer");
+        std::fs::remove_file(&sync_dir).unwrap();
+        wait_until("the listing failed", || logged_levels(&text) == ["ERROR"]).await;
+        link();
+        tokio::time::pause();
+        sleep_secs(50).await;
+        assert!(memory_contents(&db).is_empty(), "before the interval");
+        sleep_secs(20).await;
+
+        assert_eq!(memory_contents(&db), ["from peer"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_listing_is_logged_as_an_error_once_until_it_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path().join("sync");
+        std::fs::write(&sync_dir, "not a directory").unwrap();
+        let text = format!("failed to read sync directory: {}", sync_dir.display());
+        assert!(logged_levels(&text).is_empty());
+        let db = test_db();
+        let mut config = test_sync_config(&sync_dir);
+        config.poll_interval = 10;
+
+        let failures = restore_on_start(&db, &mock_embedder(), &config);
+        let (db, emb) = (Arc::new(Mutex::new(db)), Arc::new(mock_embedder()));
+        let handle = SyncHandle::start(db, emb, config, failures).await.unwrap();
+        sleep_secs(15).await;
+        assert_eq!(logged_levels(&text), ["ERROR", "DEBUG", "DEBUG"]);
+
+        std::fs::remove_file(&sync_dir).unwrap();
+        std::fs::create_dir(&sync_dir).unwrap();
+        sleep_secs(10).await;
+        std::fs::remove_dir(&sync_dir).unwrap();
+        std::fs::write(&sync_dir, "not a directory").unwrap();
+        sleep_secs(10).await;
+
+        assert_eq!(logged_levels(&text), ["ERROR", "DEBUG", "DEBUG", "ERROR"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn deleted_peer_is_no_longer_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let [kept, deleted] = ["kept.jsonl", "deleted.jsonl"].map(|name| dir.path().join(name));
+        for peer in [&kept, &deleted] {
+            std::fs::write(peer, "{\"type\":\"memo").unwrap();
+        }
+        let config = test_sync_config(dir.path());
+        let mut failures = restore_on_start(&test_db(), &mock_embedder(), &config);
+
+        std::fs::remove_file(&deleted).unwrap();
+        failures.list_peers(dir.path(), "own.jsonl").unwrap();
+        assert_eq!(failures.files.keys().collect::<Vec<_>>(), [&kept]);
+        assert!(failures.next_retry().is_some());
+
+        std::fs::remove_file(&kept).unwrap();
+        failures.list_peers(dir.path(), "own.jsonl").unwrap();
+        assert!(failures.next_retry().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_imports_peer_again_that_changed_during_its_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = dir.path().join("peer.jsonl");
+        write_peer_file(&peer, "first");
+        set_modified(&peer, SystemTime::UNIX_EPOCH);
+        let mut config = test_sync_config(dir.path());
+        config.poll_interval = 1;
+        let other = test_db();
+        store_test_memory(&other, "second");
+        let changed = export_to_bytes(&other, &ExportOptions::default()).unwrap();
+        let db = Arc::new(Mutex::new(test_db()));
+        let embedder = HookEmbedder(move |text: &str| {
+            if text == "first" {
+                // Write in place, because the import still has the file open.
+                std::fs::write(&peer, &changed)?;
+            }
+            Ok(())
+        });
+
+        let failures = PeerFailures::default();
+        let handle = SyncHandle::start(db.clone(), Arc::new(embedder), config, failures)
+            .await
+            .unwrap();
+        sleep_secs(3).await;
+
+        assert_eq!(memory_contents(&db), ["first", "second"]);
+        handle.shutdown().await.unwrap();
+    }
+
+    /// Move the paused clock forward from code that cannot await, as if the code had blocked.
+    fn block_for_secs(secs: u64) {
+        // `advance` moves the clock in its first poll.
+        let advance = std::pin::pin!(tokio::time::advance(Duration::from_secs(secs)));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let _ = advance.poll(&mut context);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_waits_a_full_interval_after_a_slow_poll() {
+        for (import_secs, expected) in [(25, [0, 35, 70]), (10, [0, 20, 40]), (3, [0, 13, 26])] {
+            let dir = tempfile::tempdir().unwrap();
+            write_peer_file(&dir.path().join("peer.jsonl"), "never imported");
+            let mut config = test_sync_config(dir.path());
+            config.poll_interval = 10;
+            let started = Instant::now();
+            let polls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = polls.clone();
+            let embedder = Arc::new(HookEmbedder(move |_: &str| {
+                recorded.lock().unwrap().push(started.elapsed().as_secs());
+                block_for_secs(import_secs);
+                anyhow::bail!("database is locked")
+            }));
+
+            let db = Arc::new(Mutex::new(test_db()));
+            let handle = SyncHandle::start(db, embedder, config, PeerFailures::default())
+                .await
+                .unwrap();
+            sleep_secs(100).await;
+
+            assert_eq!(
+                polls.lock().unwrap()[..3],
+                expected,
+                "imports that take {import_secs} s"
+            );
+            handle.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polling_retries_failed_peer_until_it_is_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        write_peer_file(&dir.path().join("peer.jsonl"), "flaky");
+        let mut config = test_sync_config(dir.path());
+        config.poll_interval = 10;
+        let db = Arc::new(Mutex::new(test_db()));
+        let handle = SyncHandle::start(
+            db.clone(),
+            fails_once_for("flaky"),
+            config,
+            PeerFailures::default(),
+        )
+        .await
+        .unwrap();
+        sleep_secs(5).await;
+        assert!(memory_contents(&db).is_empty());
+
+        sleep_secs(10).await;
+
+        assert_eq!(memory_contents(&db), ["flaky"]);
         handle.shutdown().await.unwrap();
     }
 
