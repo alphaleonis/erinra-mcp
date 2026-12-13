@@ -131,15 +131,25 @@ pub fn write_export(export_path: &Path, format: &SyncFormat, records: Vec<u8>) -
     write_atomic_if_changed(export_path, &bytes)
 }
 
-/// Export the database to this machine's own file in the sync directory.
-fn export_to_sync_dir(db: &Mutex<Database>, config: &SyncConfig) -> Result<()> {
-    let records = {
-        let db = db.lock().expect("db mutex poisoned");
-        export_to_bytes(&db, &ExportOptions::default())?
-    };
-    let export_path = config.sync_dir.join(export_filename(config));
-    write_export(&export_path, &config.format, records)?;
-    Ok(())
+/// This machine's own export file, as one run of background sync writes it.
+///
+/// It holds the resolved path, because the hostname in the filename can change during a run.
+#[derive(Clone)]
+struct OwnExport {
+    path: PathBuf,
+    format: SyncFormat,
+}
+
+impl OwnExport {
+    /// Export the database to the file.
+    fn write(&self, db: &Mutex<Database>) -> Result<()> {
+        let records = {
+            let db = db.lock().expect("db mutex poisoned");
+            export_to_bytes(&db, &ExportOptions::default())?
+        };
+        write_export(&self.path, &self.format, records)?;
+        Ok(())
+    }
 }
 
 /// Atomic export: serialize DB to bytes, then write atomically if changed.
@@ -365,7 +375,8 @@ pub struct SyncHandle {
     shutdown_tx: broadcast::Sender<()>,
     export_handle: JoinHandle<()>,
     import_handle: Option<JoinHandle<()>>,
-    config: SyncConfig,
+    own_export: OwnExport,
+    export_on_exit: bool,
     db: Arc<Mutex<Database>>,
 }
 
@@ -383,17 +394,21 @@ impl SyncHandle {
         let (shutdown_tx, _) = broadcast::channel(1);
 
         let export_filename = export_filename(&config);
-        let sync_dir = config.sync_dir.clone();
+        let sync_dir = config.sync_dir;
+        let own_export = OwnExport {
+            path: sync_dir.join(&export_filename),
+            format: config.format,
+        };
 
         // -- Export task --
         let export_db = db.clone();
-        let export_config = config.clone();
+        let task_export = own_export.clone();
         let export_interval = config.export_interval;
         let mut export_shutdown_rx = shutdown_tx.subscribe();
 
         let export_handle = tokio::spawn(async move {
             // Immediate first export
-            if let Err(e) = export_to_sync_dir(&export_db, &export_config) {
+            if let Err(e) = task_export.write(&export_db) {
                 tracing::error!("sync export failed: {e:#}");
             }
 
@@ -406,7 +421,7 @@ impl SyncHandle {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = export_to_sync_dir(&export_db, &export_config) {
+                        if let Err(e) = task_export.write(&export_db) {
                             tracing::error!("sync export failed: {e:#}");
                         }
                     }
@@ -461,7 +476,8 @@ impl SyncHandle {
             shutdown_tx,
             export_handle,
             import_handle,
-            config,
+            own_export,
+            export_on_exit: config.export_on_exit,
             db,
         })
     }
@@ -478,8 +494,8 @@ impl SyncHandle {
         }
 
         // Final export if configured (best-effort)
-        if self.config.export_on_exit
-            && let Err(e) = export_to_sync_dir(&self.db, &self.config)
+        if self.export_on_exit
+            && let Err(e) = self.own_export.write(&self.db)
         {
             tracing::warn!("export_on_exit failed: {e:#}");
         }

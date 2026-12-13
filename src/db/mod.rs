@@ -794,8 +794,8 @@ mod tests {
         })
     }
 
-    // The races depend on timing, so each test repeats its round. An outdated database hits its race
-    // in fewer rounds than a new one, so its test has more of them.
+    // Both races depend on timing, so each test repeats its round. The race on an outdated database
+    // is rarer, so its test needs more rounds.
 
     #[test]
     fn concurrent_open_of_new_database() {
