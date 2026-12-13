@@ -336,7 +336,7 @@ Erinra supports syncing memories between machines via a shared folder (e.g., Syn
 
 2. **Share the sync directory** between machines using Syncthing, Dropbox, or similar.
 
-3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
+3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). When two machines hold the same link (same source, target and relation), the newest one is kept on every machine, and a deleted link does not come back over the link that replaced it. Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
 
 ## Shared Daemon
 

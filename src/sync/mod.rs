@@ -8,7 +8,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::db::types::{ImportAction, ImportMemoryParams, Link, ReconcileDecision, Tombstone};
+use crate::db::types::{
+    EntityType, ImportAction, ImportMemoryParams, Link, ReconcileDecision, Tombstone,
+};
 
 // ── Sync record types ────────────────────────────────────────────────
 
@@ -111,6 +113,9 @@ pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Re
 /// embedding step. Phase 3 calls import_memory(), which decides again under the write lock,
 /// so a newer edit that another process commits in the meantime is kept. The embedding of
 /// the skipped memory is then wasted.
+///
+/// The import applies the file's link tombstones before its links, so a link that the file deletes
+/// never competes with its replacement in `import_link`.
 pub fn import<F>(db: &Database, embed_batch: F, reader: &mut dyn Read) -> Result<ImportStats>
 where
     F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
@@ -119,12 +124,11 @@ where
     let buf_reader = BufReader::new(reader);
     let mut pending_memories: Vec<MemoryRecord> = Vec::new();
     let mut deferred_links: Vec<Link> = Vec::new();
-    let mut deferred_tombstones: Vec<Tombstone> = Vec::new();
+    let mut link_tombstones: Vec<Tombstone> = Vec::new();
+    let mut memory_tombstones: Vec<Tombstone> = Vec::new();
 
     // Phase 1: Parse + reconcile (collect all records, defer writes)
-    // NOTE: Records are processed by type (memories, then links, then tombstones),
-    // not in stream order. This matches the export format which writes memories first.
-    // JSONL from other sources must follow the same ordering assumption.
+    // The later phases write the records by type, whatever their order in the file.
     for (line_num, line_result) in buf_reader.lines().enumerate() {
         let line = line_result.with_context(|| format!("failed to read line {}", line_num + 1))?;
         let line = line.trim();
@@ -155,7 +159,10 @@ where
                 }
             }
             SyncRecord::Link(l) => deferred_links.push(l),
-            SyncRecord::Tombstone(t) => deferred_tombstones.push(t),
+            SyncRecord::Tombstone(t) => match t.entity_type {
+                EntityType::Link => link_tombstones.push(t),
+                EntityType::Memory => memory_tombstones.push(t),
+            },
         }
     }
 
@@ -198,7 +205,10 @@ where
         }
     }
 
-    // Phase 4: Write links (after memories exist)
+    // Phase 4: Apply link tombstones
+    apply_tombstones(db, &link_tombstones, &mut stats)?;
+
+    // Phase 5: Write links (after memories exist)
     for l in &deferred_links {
         let action = db.import_link(l)?;
         match action {
@@ -208,17 +218,25 @@ where
         }
     }
 
-    // Phase 5: Apply tombstones (after memories and links exist)
-    for t in &deferred_tombstones {
-        let applied = db.apply_tombstone(t)?;
-        if applied {
+    // Phase 6: Apply memory tombstones (after memories exist)
+    apply_tombstones(db, &memory_tombstones, &mut stats)?;
+
+    Ok(stats)
+}
+
+fn apply_tombstones(
+    db: &Database,
+    tombstones: &[Tombstone],
+    stats: &mut ImportStats,
+) -> Result<()> {
+    for t in tombstones {
+        if db.apply_tombstone(t)? {
             stats.tombstones_applied += 1;
         } else {
             stats.tombstones_skipped += 1;
         }
     }
-
-    Ok(stats)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1131,7 +1149,7 @@ mod tests {
         })
     }
 
-    /// Pin a link's `created_at`, so that two links of one test never tie.
+    /// Pin a link's `created_at`, so that a test decides which of two links is newer.
     fn set_link_created_at(db: &Database, id: &str, created_at: &str) {
         let updated = db
             .conn()
@@ -1179,6 +1197,73 @@ mod tests {
 
         assert_eq!(stats.links_inserted, 1);
         assert_eq!(link_ids(&db_c), [recreated.id]);
+    }
+
+    /// Link two memories on C, delete and recreate the link on A, and sync both ways. Each link is
+    /// given as its pinned ID and `created_at`. Returns the IDs of the links on A and on C.
+    fn recreate_link_and_sync(deleted: [&str; 2], recreated: [&str; 2]) -> [Vec<String>; 2] {
+        let emb = mock_embedder();
+        let (db_a, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_c, &emb);
+        let link_as = |db: &Database, [id, created_at]: [&str; 2]| {
+            let link = db.link(&source, &target, "related_to").unwrap();
+            set_link_created_at(db, &link.id, created_at);
+            db.conn()
+                .execute("UPDATE links SET id = ?1 WHERE id = ?2", [id, &link.id])
+                .unwrap();
+        };
+        link_as(&db_c, deleted);
+        sync_into(&db_c, &db_a, &emb);
+
+        db_a.unlink_by_id(deleted[0]).unwrap();
+        link_as(&db_a, recreated);
+        sync_into(&db_a, &db_c, &emb);
+        sync_into(&db_c, &db_a, &emb);
+
+        [link_ids(&db_a), link_ids(&db_c)]
+    }
+
+    #[test]
+    fn recreated_link_with_earlier_created_at_than_deleted_one_survives_on_both_machines() {
+        let links = recreate_link_and_sync(
+            ["deleted", "2026-01-02T00:00:00.000Z"],
+            ["recreated", "2026-01-01T00:00:00.000Z"],
+        );
+
+        assert_eq!(links, [["recreated"], ["recreated"]]);
+    }
+
+    #[test]
+    fn recreated_link_with_same_created_at_as_deleted_one_survives_whichever_id_is_lower() {
+        let created_at = "2026-01-01T00:00:00.000Z";
+        for (deleted, recreated) in [("id-2", "id-1"), ("id-1", "id-2")] {
+            let links = recreate_link_and_sync([deleted, created_at], [recreated, created_at]);
+
+            assert_eq!(links, [[recreated], [recreated]], "deleted {deleted}");
+        }
+    }
+
+    #[test]
+    fn link_and_its_tombstone_in_same_file_leave_link_deleted() {
+        let emb = mock_embedder();
+        let (db_a, db_with_link) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let link = db_a.link(&source, &target, "related_to").unwrap();
+        sync_into(&db_a, &db_with_link, &emb);
+        let mut file = export_file(&db_a);
+        db_a.unlink_by_id(&link.id).unwrap();
+        file.extend(export_file(&db_a));
+
+        for (case, db) in [("has the link", db_with_link), ("is empty", test_db())] {
+            import_file(&db, &emb, &file);
+
+            assert!(link_ids(&db).is_empty(), "database that {case}");
+            assert_eq!(
+                local_tombstone_action(&db, &link.id),
+                TombstoneAction::Deleted,
+                "database that {case}"
+            );
+        }
     }
 
     #[test]
