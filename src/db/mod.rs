@@ -12,12 +12,21 @@ pub mod types;
 
 use std::path::Path;
 use std::sync::Once;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
 /// Current schema version. Increment when adding migrations.
 const SCHEMA_VERSION: u32 = 3;
+
+const CREATE_METADATA_TABLE: &str = "CREATE TABLE IF NOT EXISTS metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);";
+
+/// The time between two attempts to switch a busy database to WAL mode.
+const WAL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 static SQLITE_VEC_INIT: Once = Once::new();
 
@@ -103,9 +112,7 @@ impl Database {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open database at {}", path.display()))?;
         Self::restrict_file_permissions(path)?;
-        conn.pragma_update(None, "journal_mode", "wal")?;
-        conn.pragma_update(None, "busy_timeout", config.busy_timeout_ms)?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Self::configure_connection(&conn, config)?;
         Ok(Self {
             conn,
             max_content_size: config.max_content_size,
@@ -125,13 +132,28 @@ impl Database {
         Ok(())
     }
 
-    fn init(conn: Connection, config: &DbConfig) -> Result<Self> {
-        // WAL mode for concurrent access (no-op on in-memory databases).
-        conn.pragma_update(None, "journal_mode", "wal")?;
+    /// Sets WAL mode, the busy timeout and foreign key checks.
+    ///
+    /// The switch to WAL mode can fail at once while another connection uses the database,
+    /// whatever `busy_timeout` says. The loop therefore does the waiting, for up to that time.
+    fn configure_connection(conn: &Connection, config: &DbConfig) -> rusqlite::Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(config.busy_timeout_ms.into());
+        // An attempt that waits itself could end long after the deadline.
+        conn.busy_timeout(Duration::ZERO)?;
+        while let Err(e) = conn.pragma_update(None, "journal_mode", "wal") {
+            let is_busy = e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+            if !is_busy || Instant::now() >= deadline {
+                return Err(e);
+            }
+            std::thread::sleep(WAL_RETRY_INTERVAL);
+        }
         conn.pragma_update(None, "busy_timeout", config.busy_timeout_ms)?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "foreign_keys", "ON")
+    }
 
-        let mut db = Self {
+    fn init(conn: Connection, config: &DbConfig) -> Result<Self> {
+        Self::configure_connection(&conn, config)?;
+        let db = Self {
             conn,
             max_content_size: config.max_content_size,
         };
@@ -195,20 +217,21 @@ impl Database {
         Ok(())
     }
 
-    /// Apply schema migrations up to SCHEMA_VERSION.
-    fn migrate(&mut self, config: &DbConfig) -> Result<()> {
+    /// Apply schema migrations up to SCHEMA_VERSION, each in its own transaction.
+    ///
+    /// It takes no write lock when the schema is up to date, so the database then opens while
+    /// another connection holds that lock.
+    fn migrate(&self, config: &DbConfig) -> Result<()> {
         // Bootstrap the metadata table (must exist before we can check schema version).
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS metadata (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );",
-        )?;
+        self.conn.execute_batch(CREATE_METADATA_TABLE)?;
 
-        let current = self.schema_version()?;
-
-        for version in (current + 1)..=SCHEMA_VERSION {
-            let tx = self.conn.transaction()?;
+        while self.schema_version()? < SCHEMA_VERSION {
+            let tx = self.write_transaction()?;
+            // Another connection can apply migrations until this one holds the write lock.
+            let version = self.schema_version()? + 1;
+            if version > SCHEMA_VERSION {
+                break;
+            }
             match version {
                 1 => Self::migration_v1(&tx, config)?,
                 2 => Self::migration_v2(&tx)?,
@@ -530,7 +553,7 @@ mod tests {
     #[test]
     fn migration_is_idempotent() {
         let config = test_config();
-        let mut db = Database::open_in_memory(&config).unwrap();
+        let db = Database::open_in_memory(&config).unwrap();
         assert_eq!(db.schema_version().unwrap(), 3);
         // Running migrate again should be a no-op.
         db.migrate(&config).unwrap();
@@ -720,5 +743,157 @@ mod tests {
             mode, 0o600,
             "database file should be owner-only (0600), got {mode:o}"
         );
+    }
+
+    // ── Opening while other connections use the database ─────────────
+
+    fn config_with_busy_timeout(busy_timeout_ms: u32) -> DbConfig {
+        DbConfig {
+            busy_timeout_ms,
+            ..DbConfig::default()
+        }
+    }
+
+    /// Returns the name and SQL of every schema object, which includes the triggers and indexes.
+    fn schema(db: &Database) -> Vec<(String, Option<String>)> {
+        db.conn()
+            .prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Opens the database on eight connections at once, and checks the schema that each one sees.
+    /// Returns the errors of the connections that failed.
+    fn open_concurrently(path: &Path) -> Vec<String> {
+        const CONNECTIONS: usize = 8;
+        let expected = schema(&Database::open_in_memory(&test_config()).unwrap());
+        let barrier = std::sync::Barrier::new(CONNECTIONS);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..CONNECTIONS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        let db = Database::open(path, &test_config())?;
+                        anyhow::ensure!(
+                            db.schema_version()? == SCHEMA_VERSION && schema(&db) == expected,
+                            "opened with an incomplete schema at version {}",
+                            db.schema_version()?
+                        );
+                        Ok(())
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().unwrap().err())
+                .map(|e| format!("{e:#}"))
+                .collect()
+        })
+    }
+
+    // The races depend on timing, so each test repeats its round. An outdated database hits its race
+    // in fewer rounds than a new one, so its test has more of them.
+
+    #[test]
+    fn concurrent_open_of_new_database() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let errors = open_concurrently(&dir.path().join("test.sqlite"));
+            assert!(errors.is_empty(), "round {round}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn concurrent_open_of_outdated_database() {
+        for round in 0..40 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            test_support::create_outdated_database(&path, &test_config());
+            let errors = open_concurrently(&path);
+            assert!(errors.is_empty(), "round {round}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn open_waits_for_the_wal_switch() {
+        for open in [Database::open, Database::open_unverified] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let holder = Connection::open(&path).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::thread::scope(|scope| {
+                let opened = scope.spawn(|| open(&path, &config_with_busy_timeout(10_000)));
+                std::thread::sleep(Duration::from_millis(100));
+                holder.execute_batch("COMMIT").unwrap();
+
+                let db = opened.join().unwrap().unwrap();
+                let mode: String = db
+                    .conn()
+                    .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                    .unwrap();
+                assert_eq!(mode, "wal");
+            });
+        }
+    }
+
+    #[test]
+    fn open_gives_up_on_the_wal_switch_after_busy_timeout() {
+        // With EXCLUSIVE, SQLite itself can wait in the switch. With IMMEDIATE, it cannot.
+        for begin in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let holder = Connection::open(&path).unwrap();
+            holder.execute_batch(begin).unwrap();
+
+            let start = Instant::now();
+            let result = Database::open(&path, &config_with_busy_timeout(300));
+            let waited = start.elapsed();
+
+            let error = result.err().expect("the database is locked");
+            let code = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code());
+            assert_eq!(code, Some(ErrorCode::DatabaseBusy), "{begin}: {error:#}");
+            assert!(
+                (Duration::from_millis(300)..Duration::from_secs(3)).contains(&waited),
+                "{begin}: waited {waited:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_fails_without_a_retry_when_the_file_is_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sqlite");
+        std::fs::write(
+            &path,
+            "not a database, but longer than the header ".repeat(100),
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        let result = Database::open(&path, &config_with_busy_timeout(10_000));
+
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn open_while_locked_works_when_schema_is_current_or_newer() {
+        for version in [SCHEMA_VERSION, SCHEMA_VERSION + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("test.sqlite");
+            let db = Database::open(&path, &test_config()).unwrap();
+            db.set_metadata("schema_version", &version.to_string())
+                .unwrap();
+            let holder = Connection::open(&path).unwrap();
+            holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+            let db = Database::open(&path, &config_with_busy_timeout(100)).unwrap();
+            assert_eq!(db.schema_version().unwrap(), version);
+        }
     }
 }

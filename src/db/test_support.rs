@@ -1,6 +1,25 @@
-//! Test helpers shared by the `ops_*` modules and `sync`.
+//! Test helpers shared by the `db` modules and `sync`.
 
-use super::Database;
+use std::path::Path;
+
+use super::{CREATE_METADATA_TABLE, Database, DbConfig, register_sqlite_vec};
+
+/// Creates a database file at schema version 1, with the embedding model of `config` and no
+/// memories.
+pub(crate) fn create_outdated_database(path: &Path, config: &DbConfig) {
+    register_sqlite_vec();
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    conn.pragma_update(None, "journal_mode", "wal").unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute_batch(CREATE_METADATA_TABLE).unwrap();
+    Database::migration_v1(&tx, config).unwrap();
+    tx.execute(
+        "INSERT INTO metadata (key, value) VALUES ('schema_version', '1')",
+        [],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
 
 /// Holds the write lock on a second connection, with `pending_sql` uncommitted.
 ///
