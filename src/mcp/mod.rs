@@ -39,8 +39,9 @@ impl ErinraServer {
     }
 
     /// Refresh the cached instructions after a mutation.
-    /// Spawns a background task so the handler can return immediately.
-    pub(crate) fn refresh_instructions(&self) {
+    /// Spawns a background task so the handler can return immediately, and returns the handle of
+    /// that task.
+    pub(crate) fn refresh_instructions(&self) -> tokio::task::JoinHandle<()> {
         let service = self.service.clone();
         let instructions = Arc::clone(&self.instructions);
         tokio::task::spawn(async move {
@@ -53,7 +54,7 @@ impl ErinraServer {
                     tracing::warn!("failed to refresh instructions: {e}");
                 }
             }
-        });
+        })
     }
 
     fn build_instructions(db: &Database) -> anyhow::Result<String> {
@@ -290,8 +291,7 @@ mod tests {
             .unwrap();
 
         // Refresh the cached instructions and wait for the background task.
-        server.refresh_instructions();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.refresh_instructions().await.unwrap();
 
         let instructions = server.get_info().instructions.unwrap_or_default();
         assert!(
@@ -332,8 +332,7 @@ mod tests {
                 .unwrap();
         }
 
-        server.refresh_instructions();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        server.refresh_instructions().await.unwrap();
 
         let instructions = server.get_info().instructions.unwrap_or_default();
 
