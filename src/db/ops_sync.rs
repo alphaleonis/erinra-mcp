@@ -69,32 +69,12 @@ impl Database {
     }
 
     /// Export all links, sorted by created_at ASC, id ASC.
-    /// If `since` is provided, only links with created_at > since are returned.
-    pub fn export_links(&self, since: Option<&str>) -> DbResult<Vec<Link>> {
-        let conn = self.conn();
-
-        let (sql, params): (String, Vec<Value>) = if let Some(ts) = since {
-            (
-                "SELECT id, source_id, target_id, relation, created_at \
-                 FROM links WHERE created_at > ?1 \
-                 ORDER BY created_at ASC, id ASC"
-                    .to_string(),
-                vec![Value::Text(ts.to_string())],
-            )
-        } else {
-            (
-                "SELECT id, source_id, target_id, relation, created_at \
-                 FROM links ORDER BY created_at ASC, id ASC"
-                    .to_string(),
-                vec![],
-            )
-        };
-
-        let mut stmt = conn.prepare(&sql)?;
-        let links: Vec<Link> = stmt
-            .query_map(rusqlite::params_from_iter(&params), map_link)?
-            .collect::<Result<_, _>>()?;
-
+    pub fn export_links(&self) -> DbResult<Vec<Link>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT id, source_id, target_id, relation, created_at \
+             FROM links ORDER BY created_at ASC, id ASC",
+        )?;
+        let links: Vec<Link> = stmt.query_map([], map_link)?.collect::<Result<_, _>>()?;
         Ok(links)
     }
 
@@ -828,7 +808,7 @@ mod tests {
                 .unwrap();
 
             assert_eq!(applied, want_applied, "{case}");
-            assert!(db.export_links(None).unwrap().is_empty(), "{case}");
+            assert!(db.export_links().unwrap().is_empty(), "{case}");
             let want_ts = if ts > T_LOCAL { ts } else { T_LOCAL };
             assert_eq!(
                 tombstone_row(&db, EntityType::Link, &link.id),
@@ -864,7 +844,7 @@ mod tests {
             let action = seed_link(&db, incoming, T_LOCAL);
 
             assert_eq!(action, want, "local {local}, incoming {incoming}");
-            let links = db.export_links(None).unwrap();
+            let links = db.export_links().unwrap();
             let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
             assert_eq!(ids, ["l2"], "local {local}, incoming {incoming}");
         }
@@ -919,7 +899,7 @@ mod tests {
         let action = seed_link(&db, "deleted", T_NEWER);
 
         assert_eq!(action, ImportAction::Skipped);
-        let links = db.export_links(None).unwrap();
+        let links = db.export_links().unwrap();
         let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
         assert_eq!(ids, ["live"]);
         assert_eq!(db.export_tombstones().unwrap().len(), 1);
@@ -969,7 +949,7 @@ mod tests {
         let action = seed_link(&db, "l1", T_LOCAL);
 
         assert_eq!(action, ImportAction::Inserted);
-        assert_eq!(db.export_links(None).unwrap().len(), 1);
+        assert_eq!(db.export_links().unwrap().len(), 1);
     }
 
     #[test]
@@ -985,7 +965,7 @@ mod tests {
 
         assert_eq!(action, ImportAction::Skipped);
         assert!(db.conn().is_autocommit(), "a transaction is still open");
-        assert_eq!(db.export_links(None).unwrap().len(), 1);
+        assert_eq!(db.export_links().unwrap().len(), 1);
         assert!(db.export_tombstones().unwrap().is_empty());
     }
 
@@ -1000,7 +980,7 @@ mod tests {
 
         assert_eq!(action, ImportAction::Skipped);
         assert!(db.conn().is_autocommit(), "a transaction is still open");
-        assert!(db.export_links(None).unwrap().is_empty());
+        assert!(db.export_links().unwrap().is_empty());
     }
 
     #[test]
@@ -1035,7 +1015,7 @@ mod tests {
             assert_eq!(action, ImportAction::Skipped, "{id}");
             assert!(db.conn().is_autocommit(), "{id} left a transaction open");
         }
-        assert_eq!(db.export_links(None).unwrap().len(), 1);
+        assert_eq!(db.export_links().unwrap().len(), 1);
         assert!(db.export_tombstones().unwrap().is_empty());
     }
 
@@ -1536,7 +1516,7 @@ mod tests {
         // Archiving leaves updated_at unchanged, so the memory import skips the row and the
         // tombstone carries the archive.
         import_all_memories(&src.export_memories(None).unwrap());
-        for link in src.export_links(None).unwrap() {
+        for link in src.export_links().unwrap() {
             dst.import_link(&link).unwrap();
         }
         for tombstone in src.export_tombstones().unwrap() {

@@ -58,7 +58,8 @@ enum Command {
         /// Compress output with gzip
         #[arg(long)]
         gzip: bool,
-        /// Only export memories created/updated after this timestamp
+        /// Only export memories created/updated after this timestamp. Links and tombstones are always
+        /// included
         #[arg(long)]
         since: Option<String>,
     },

@@ -42,6 +42,8 @@ pub struct MemoryRecord {
 
 #[derive(Default)]
 pub struct ExportOptions {
+    /// The timestamp after which a memory must have been updated to be exported, or None to export
+    /// every memory. It does not filter links and tombstones.
     pub since: Option<String>,
 }
 
@@ -60,7 +62,12 @@ pub struct ImportStats {
 
 /// Export memories, links, and tombstones to a JSONL writer.
 /// Returns the number of records written.
+///
+/// The export always includes every link, because a link's `created_at` does not say when the link
+/// arrived on this machine.
 pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Result<usize> {
+    // Without one snapshot, the file could hold a replaced link's tombstone but not its replacement.
+    let _snapshot = db.conn().unchecked_transaction()?;
     let mut count = 0;
 
     // Export memories.
@@ -82,7 +89,7 @@ pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Re
     }
 
     // Export links.
-    let links = db.export_links(opts.since.as_deref())?;
+    let links = db.export_links()?;
     for l in &links {
         let record = SyncRecord::Link(l.clone());
         serde_json::to_writer(&mut *writer, &record)?;
@@ -1162,7 +1169,7 @@ mod tests {
     }
 
     fn link_ids(db: &Database) -> Vec<String> {
-        let links = db.export_links(None).unwrap();
+        let links = db.export_links().unwrap();
         links.into_iter().map(|l| l.id).collect()
     }
 
@@ -1241,6 +1248,101 @@ mod tests {
 
             assert_eq!(links, [[recreated], [recreated]], "deleted {deleted}");
         }
+    }
+
+    #[test]
+    fn export_replaced_link_with_since_after_the_winning_link_leaves_peer_with_it() {
+        let emb = mock_embedder();
+        let (db_a, db_peer) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        sync_into(&db_a, &db_peer, &emb);
+        let losing = db_peer.link(&source, &target, "related_to").unwrap();
+        let winning = db_a.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db_peer, &losing.id, "2026-01-01T00:00:00.000Z");
+        set_link_created_at(&db_a, &winning.id, "2026-01-02T00:00:00.000Z");
+        sync_into(&db_peer, &db_a, &emb);
+
+        let mut file = Vec::new();
+        let opts = ExportOptions {
+            since: Some("2099-01-01T00:00:00.000Z".into()),
+        };
+        export(&db_a, &mut file, &opts).unwrap();
+        let stats = import_file(&db_peer, &emb, &file);
+
+        assert_eq!(link_ids(&db_peer), [winning.id]);
+        assert_eq!(stats.memories_skipped, 0, "the file holds no memories");
+    }
+
+    /// Collects an export in memory, and runs `on_first_link` once, when the first link record is
+    /// written.
+    struct InterruptedExport<F: FnOnce()> {
+        file: Vec<u8>,
+        on_first_link: Option<F>,
+    }
+
+    impl<F: FnOnce()> Write for InterruptedExport<F> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.file.extend_from_slice(bytes);
+            if String::from_utf8_lossy(&self.file).contains(r#""record_type":"link""#)
+                && let Some(interrupt) = self.on_first_link.take()
+            {
+                interrupt();
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn export_replaced_link_by_another_connection_midway_leaves_peer_with_one_link() {
+        let emb = mock_embedder();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        let other_connection = Database::open(&path, &DbConfig::default()).unwrap();
+        let (db_peer, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db, &emb);
+        sync_into(&db, &db_c, &emb);
+        let losing = db.link(&source, &target, "related_to").unwrap();
+        let winning = db_c.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db, &losing.id, "2026-01-01T00:00:00.000Z");
+        set_link_created_at(&db_c, &winning.id, "2026-01-02T00:00:00.000Z");
+        sync_into(&db, &db_peer, &emb);
+
+        let mut writer = InterruptedExport {
+            file: Vec::new(),
+            on_first_link: Some(|| {
+                sync_into(&db_c, &other_connection, &emb);
+            }),
+        };
+        export(&db, &mut writer, &ExportOptions::default()).unwrap();
+        import_file(&db_peer, &emb, &writer.file);
+
+        assert_eq!(link_ids(&db), [winning.id], "replaced during the export");
+        assert_eq!(link_ids(&db_peer).len(), 1);
+    }
+
+    #[test]
+    fn export_ignores_write_lock_elsewhere_and_leaves_no_transaction_open() {
+        let emb = mock_embedder();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        store_endpoints(&db, &emb);
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let count = export(&db, &mut Vec::new(), &ExportOptions::default()).unwrap();
+        assert_eq!(count, 2);
+        assert!(db.conn().is_autocommit(), "after a successful export");
+
+        let mut too_small: &mut [u8] = &mut [0; 10];
+        assert!(export(&db, &mut too_small, &ExportOptions::default()).is_err());
+        assert!(db.conn().is_autocommit(), "after a failed write");
     }
 
     #[test]

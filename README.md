@@ -137,7 +137,7 @@ erinra export <OUTPUT> [OPTIONS]
 | Option | Description |
 |--------|-------------|
 | `--gzip` | Compress output with gzip |
-| `--since <TIMESTAMP>` | Only export memories created/updated after this timestamp |
+| `--since <TIMESTAMP>` | Only export memories created/updated after this timestamp. Links and tombstones (records of archives, unarchives and deletions) are always included |
 
 ### `import` -- Import memories
 
