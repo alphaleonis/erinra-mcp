@@ -12,9 +12,13 @@ const BATCH_SIZE: usize = 100;
 /// Replaces the embedding of every memory, archived ones included, with one from `embedder`, and
 /// records `model_name` as the database's model. Returns the number of memories.
 ///
-/// It embeds without a lock, so other processes can use the database in the meantime. A memory that
-/// they add or edit is embedded under the write lock. `on_progress` gets the number of memories
-/// embedded so far and their total, without those embedded under the lock.
+/// It embeds without a lock, so other processes can use the database in the meantime. It repeats
+/// this for the memories that they add or edit, until it finds no new text. Only a text that
+/// arrives after that is embedded under the write lock.
+///
+/// `on_progress` gets the number of memories embedded so far and their total, without those
+/// embedded under the lock. Neither number ever falls. A memory counts again when an edit gives it
+/// a new text.
 ///
 /// # Errors
 ///
@@ -23,10 +27,20 @@ pub fn reembed(
     db: &mut Database,
     embedder: &dyn Embedder,
     model_name: &str,
-    on_progress: impl FnMut(usize, usize),
+    mut on_progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let mut embeddings = HashMap::new();
-    embed_missing(embedder, &db.memory_texts()?, &mut embeddings, on_progress)?;
+    let mut embedded = 0;
+    loop {
+        let memories = db.memory_texts()?;
+        let in_pass = embed_missing(embedder, &memories, &mut embeddings, |done, total| {
+            on_progress(embedded + done, embedded + total);
+        })?;
+        if in_pass == 0 {
+            break;
+        }
+        embedded += in_pass;
+    }
 
     let count = db.replace_embeddings(model_name, embedder.dimensions(), |current| {
         embed_missing(embedder, current, &mut embeddings, |_, _| {})?;
@@ -36,12 +50,13 @@ pub fn reembed(
 }
 
 /// Adds the embedding of each text that `embeddings`, which is keyed by text, does not hold yet.
+/// Returns the number of memories with such a text.
 fn embed_missing(
     embedder: &dyn Embedder,
     memories: &[(String, String)],
     embeddings: &mut HashMap<String, Vec<f32>>,
     mut on_progress: impl FnMut(usize, usize),
-) -> Result<()> {
+) -> Result<usize> {
     let missing: Vec<&str> = memories
         .iter()
         .map(|(_, content)| content.as_str())
@@ -62,13 +77,14 @@ fn embed_missing(
         done += texts.len();
         on_progress(done, missing.len());
     }
-    Ok(())
+    Ok(done)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     use super::*;
     use crate::db::DbConfig;
@@ -387,6 +403,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn embeds_without_write_lock_while_memories_arrive() {
+        /// Adds a memory in each of its first three calls, if another connection can write then.
+        struct Busy {
+            other: Mutex<Database>,
+            could_write: Mutex<Vec<bool>>,
+        }
+        impl Embedder for Busy {
+            fn embed_documents(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                let other = self.other.lock().unwrap();
+                let mut could_write = self.could_write.lock().unwrap();
+                let can_write = other.conn().execute_batch("BEGIN IMMEDIATE; ROLLBACK");
+                could_write.push(can_write.is_ok());
+                if can_write.is_ok() && could_write.len() <= 3 {
+                    store(&other, OLD, &format!("added {}", could_write.len()));
+                }
+                SAME_DIMS.embed_documents(texts)
+            }
+            fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+                SAME_DIMS.embed_query(query)
+            }
+            fn dimensions(&self) -> u32 {
+                SAME_DIMS.dimensions()
+            }
+        }
+        let db = TestDb::new(&["one"]);
+        let other = db.open_old();
+        other.conn().busy_timeout(Duration::ZERO).unwrap();
+        let embedder = Busy {
+            other: Mutex::new(other),
+            could_write: Mutex::default(),
+        };
+
+        let mut handle = db.open_for_reembed(SAME_DIMS);
+        let count = reembed(&mut handle, &embedder, SAME_DIMS.0, |_, _| {}).unwrap();
+
+        assert_eq!(*embedder.could_write.lock().unwrap(), [true; 4]);
+        assert_eq!(count, 4);
+        assert_embedded_with(&db.path, SAME_DIMS);
+    }
+
     /// The memory is in the first batch, and the run is interrupted in the first or the second one.
     #[test]
     fn memory_archived_during_the_run() {
@@ -504,6 +561,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_run_keeps_only_the_edit_made_while_it_waits_for_the_write_lock() {
+        for model in [SAME_DIMS, OTHER_DIMS] {
+            let db = TestDb::new(&["edited", "other"]);
+            let mut expected = State::of(&db.path);
+            let mut memories = expected.memories.iter_mut();
+            memories.find(|m| m.1 == "edited").unwrap().1 = "rejected".into();
+            let mut handle = db.open_for_reembed(model);
+            hold_write_lock_elsewhere(
+                &mut handle,
+                "UPDATE memories SET content = 'rejected' WHERE content = 'edited'",
+            );
+
+            let result = reembed(&mut handle, &model, model.0, |_, _| {});
+
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("text rejected"), "{error}");
+            assert!(handle.conn().is_autocommit(), "a transaction is still open");
+            assert!(State::of(&db.path) == expected, "{}", model.0);
+        }
+    }
+
+    #[test]
     fn failed_run_changes_nothing_when_an_embedding_is_missing() {
         struct OneShort(Model);
         impl Embedder for OneShort {
@@ -591,5 +670,31 @@ mod tests {
         .unwrap();
 
         assert_eq!(progress, [(100, 102), (102, 102)]);
+    }
+
+    /// Two memories share a text, and the edit brings back a text that is already embedded.
+    #[test]
+    fn progress_is_reported_across_passes() {
+        let db = TestDb::new(&["same", "same", "edited"]);
+        let other = db.open_old();
+        let embedder = Interrupted {
+            model: SAME_DIMS,
+            trigger: "edited",
+            then: Mutex::new(Some(move || {
+                update_content(&other, OLD, &id_of(&other, "edited"), "same");
+                for i in 0..BATCH_SIZE + 2 {
+                    store(&other, OLD, &format!("added {i}"));
+                }
+            })),
+        };
+        let mut progress = Vec::new();
+
+        let mut handle = db.open_for_reembed(SAME_DIMS);
+        reembed(&mut handle, &embedder, SAME_DIMS.0, |done, total| {
+            progress.push((done, total));
+        })
+        .unwrap();
+
+        assert_eq!(progress, [(3, 3), (103, 105), (105, 105)]);
     }
 }
