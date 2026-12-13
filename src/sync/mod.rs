@@ -175,6 +175,8 @@ where
 
     // Phase 2: Batch embed
     if !pending_memories.is_empty() {
+        // import_memory() checks this again, but only after the expensive embedding step.
+        db.check_embedding_model()?;
         let texts: Vec<&str> = pending_memories
             .iter()
             .map(|m| m.content.as_str())
@@ -235,7 +237,7 @@ where
 mod tests {
     use super::*;
     use crate::db::DbConfig;
-    use crate::db::test_support::hold_write_lock_elsewhere;
+    use crate::db::test_support::{hold_write_lock_elsewhere, switch_model_elsewhere};
     use crate::db::types::{StoreParams, TombstoneAction};
     use crate::embedding::{Embedder, MockEmbedder};
 
@@ -326,6 +328,48 @@ mod tests {
         assert_eq!(memory.content, "edited here");
         assert_eq!(memory.updated_at, "2026-03-01T00:00:00.000Z");
         assert_eq!((stats.memories_updated, stats.memories_skipped), (0, 1));
+    }
+
+    #[test]
+    fn model_changed_import_fails_without_embedding_or_writing() {
+        let emb = mock_embedder();
+        let db_peer = test_db();
+        store_endpoints(&db_peer, &emb);
+        let file = export_file(&db_peer);
+        for model in [("same-dimensions", 768), ("other-dimensions", 384)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db.sqlite");
+            let db = Database::open(&path, &DbConfig::default()).unwrap();
+            switch_model_elsewhere(&path, model);
+
+            let result = import(
+                &db,
+                |_| panic!("the import embedded memories"),
+                &mut file.as_slice(),
+            );
+
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("restart Erinra"), "{error}");
+            assert!(db.export_memories(None).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn model_changed_import_still_takes_links_and_archives() {
+        let emb = mock_embedder();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        let db_peer = test_db();
+        let [source, target] = store_endpoints(&db_peer, &emb);
+        sync_into(&db_peer, &db, &emb);
+        db_peer.link(&source, &target, "related_to").unwrap();
+        db_peer.archive(&target).unwrap();
+        switch_model_elsewhere(&path, ("same-dimensions", 768));
+
+        let stats = import_file(&db, &emb, &export_file(&db_peer));
+
+        assert_eq!((stats.links_inserted, stats.tombstones_applied), (1, 1));
     }
 
     #[test]

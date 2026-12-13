@@ -169,6 +169,16 @@ erinra reembed [OPTIONS]
 |--------|-------------|
 | `--model <NAME>` | Override the embedding model |
 
+Computes the embedding of every memory again, including archived ones, and rebuilds the vector index. Other Erinra processes can keep using the database in the meantime; they wait only for the short write at the end, which also takes in memories that were added or edited during the run. An interrupted or failed run changes no embeddings, and the database keeps its model. Only pending schema upgrades, which every command that writes to the database applies first, stay.
+
+To switch to another model:
+
+1. Run `erinra reembed --model <NAME>`.
+2. Set `embedding.model` in `config.toml` to the same name. `reembed` does not change the config.
+3. Restart running Erinra processes, including the dashboard daemon. A restarted `serve` connects to a daemon that still runs, so restarting only `serve` is not enough.
+
+A process that still uses the old model cannot store, merge, import or search memories, or change a memory's content. These operations fail with an error that asks you to restart Erinra.
+
 ### `status` -- Print database stats
 
 ```
@@ -377,6 +387,7 @@ erinra/
   src/
     main.rs         # CLI entry point (clap): serve, export, import, sync, reembed, status, dash, models
     config.rs       # TOML config with env var overrides and validation
+    reembed.rs      # Replaces all embeddings with those of another model
     relay.rs        # Stdio-to-HTTP relay for shared daemon mode
     mcp/            # MCP server, stdio JSON-RPC, tool handlers (12 tools)
     db/             # SQLite schema, queries, migrations, hybrid search + RRF merge

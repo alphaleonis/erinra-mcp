@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
 
+use error::{DbError, DbResult};
+
 /// Current schema version. Increment when adding migrations.
 const SCHEMA_VERSION: u32 = 3;
 
@@ -70,9 +72,18 @@ impl Default for DbConfig {
     }
 }
 
+/// An embedding model, as the database records it.
+struct EmbeddingModel {
+    name: String,
+    dimensions: u32,
+}
+
 /// Manages the SQLite database connection and schema.
 pub struct Database {
     conn: Connection,
+    /// The model whose embeddings this process stores and searches with, or None when the database
+    /// was opened without one.
+    embedding_model: Option<EmbeddingModel>,
     /// Maximum content size in bytes (enforced on store/update/merge).
     max_content_size: usize,
 }
@@ -83,13 +94,17 @@ impl Database {
     /// Verifies that the stored embedding config matches the provided config —
     /// callers must have loaded the embedder to supply correct dimensions.
     pub fn open(path: &Path, config: &DbConfig) -> Result<Self> {
+        let db = Self::init(Self::connect(path)?, config)?;
+        db.verify_embedding_config(config)?;
+        Ok(db)
+    }
+
+    fn connect(path: &Path) -> Result<Connection> {
         register_sqlite_vec();
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open database at {}", path.display()))?;
         Self::restrict_file_permissions(path)?;
-        let db = Self::init(conn, config)?;
-        db.verify_embedding_config(config)?;
-        Ok(db)
+        Ok(conn)
     }
 
     /// Open an in-memory database (for testing).
@@ -106,17 +121,23 @@ impl Database {
     ///
     /// Skips both embedding config verification and schema migrations.
     /// Used by CLI commands (e.g. `status`) that don't load the embedder
-    /// and should not modify the database.
+    /// and should not modify the database. Storing or searching embeddings fails.
     pub fn open_unverified(path: &Path, config: &DbConfig) -> Result<Self> {
-        register_sqlite_vec();
-        let conn = Connection::open(path)
-            .with_context(|| format!("failed to open database at {}", path.display()))?;
-        Self::restrict_file_permissions(path)?;
+        let conn = Self::connect(path)?;
         Self::configure_connection(&conn, config)?;
         Ok(Self {
             conn,
+            embedding_model: None,
             max_content_size: config.max_content_size,
         })
+    }
+
+    /// Open an existing database to replace its embeddings, see [`crate::reembed`].
+    ///
+    /// Applies schema migrations, but does not compare the recorded embedding model with the one
+    /// in `config`, which is the model to switch to.
+    pub fn open_for_reembed(path: &Path, config: &DbConfig) -> Result<Self> {
+        Self::init(Self::connect(path)?, config)
     }
 
     /// Set restrictive permissions (owner-only read/write) on the database file.
@@ -155,6 +176,10 @@ impl Database {
         Self::configure_connection(&conn, config)?;
         let db = Self {
             conn,
+            embedding_model: Some(EmbeddingModel {
+                name: config.embedding_model.clone(),
+                dimensions: config.embedding_dimensions,
+            }),
             max_content_size: config.max_content_size,
         };
         db.migrate(config)?;
@@ -202,7 +227,7 @@ impl Database {
 
     /// Recreate the vec0 virtual table with new dimensions.
     /// Drops all existing embeddings — the caller must re-insert them.
-    pub fn recreate_vec_table(&self, new_dims: u32) -> Result<()> {
+    pub(crate) fn recreate_vec_table(&self, new_dims: u32) -> Result<()> {
         self.conn
             .execute("DROP TABLE IF EXISTS memory_embeddings", [])?;
         self.conn.execute(
@@ -421,7 +446,8 @@ impl Database {
     /// Verify that the stored embedding config matches the provided config.
     /// Refuses to start if there's a mismatch (vectors from different models are incomparable).
     fn verify_embedding_config(&self, config: &DbConfig) -> Result<()> {
-        if let Some(stored_model) = self.get_metadata("embedding_model")?
+        let (stored_model, stored_dims) = self.recorded_embedding_model()?;
+        if let Some(stored_model) = stored_model
             && stored_model != config.embedding_model
         {
             bail!(
@@ -432,19 +458,50 @@ impl Database {
                 config.embedding_model
             );
         }
-        if let Some(stored_dims) = self.get_metadata("embedding_dimensions")? {
-            let stored: u32 = stored_dims
-                .parse()
-                .context("invalid embedding_dimensions in metadata")?;
-            if stored != config.embedding_dimensions {
-                bail!(
-                    "embedding dimensions mismatch: database uses {} but config specifies {}",
-                    stored,
-                    config.embedding_dimensions
-                );
-            }
+        if let Some(stored) = stored_dims
+            && stored != config.embedding_dimensions
+        {
+            bail!(
+                "embedding dimensions mismatch: database uses {} but config specifies {}",
+                stored,
+                config.embedding_dimensions
+            );
         }
         Ok(())
+    }
+
+    /// Checks that the database still records the model that this process uses.
+    ///
+    /// Call it first in each transaction that stores an embedding or searches with one, because
+    /// another process can replace all embeddings at any time before the transaction.
+    ///
+    /// # Errors
+    ///
+    /// - `EmbeddingModelChanged` when the recorded name or dimensions differ. A value that is not
+    ///   recorded does not count as different.
+    /// - `Internal` when the database was opened without a model.
+    pub(crate) fn check_embedding_model(&self) -> DbResult<()> {
+        let used = self
+            .embedding_model
+            .as_ref()
+            .context("the database was opened without an embedding model")?;
+        let (name, dimensions) = self.recorded_embedding_model()?;
+        if name.is_some_and(|name| name != used.name)
+            || dimensions.is_some_and(|dimensions| dimensions != used.dimensions)
+        {
+            return Err(DbError::EmbeddingModelChanged);
+        }
+        Ok(())
+    }
+
+    /// Returns the recorded name and dimensions of the embedding model, each None when missing.
+    fn recorded_embedding_model(&self) -> Result<(Option<String>, Option<u32>)> {
+        let dimensions = self
+            .get_metadata("embedding_dimensions")?
+            .map(|dimensions| dimensions.parse())
+            .transpose()
+            .context("invalid embedding_dimensions in metadata")?;
+        Ok((self.get_metadata("embedding_model")?, dimensions))
     }
 }
 

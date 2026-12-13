@@ -31,6 +31,14 @@ pub enum DbError {
         relation: String,
     },
 
+    /// Another process re-embedded the memories with another model. The message is constant, because
+    /// background sync logs an error again when its text changes.
+    #[error(
+        "the embedding model was changed by `erinra reembed`. Check that `embedding.model` in the \
+         config names the new model, then restart Erinra, including the dashboard daemon if it runs"
+    )]
+    EmbeddingModelChanged,
+
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
 }
@@ -131,6 +139,21 @@ mod tests {
             max: 100_000,
         };
         assert_eq!(err.to_string(), "content is 200000 bytes, max is 100000");
+    }
+
+    #[test]
+    fn embedding_model_changed_tells_the_user_what_to_do() {
+        let err = DbError::EmbeddingModelChanged;
+        assert!(err.is_user_facing());
+        let message = err.to_string();
+        for part in [
+            "embedding model was changed",
+            "restart Erinra",
+            "`embedding.model`",
+            "dashboard daemon",
+        ] {
+            assert!(message.contains(part), "{part:?} is not in: {message}");
+        }
     }
 
     #[test]

@@ -43,6 +43,7 @@ erinra/
     lib.rs               # Crate root, re-exports public modules
     config.rs            # TOML config with env var overrides and validation
     service.rs           # MemoryService layer (coordinates db + embedding for store/update/merge/import)
+    reembed.rs           # Replaces all embeddings with those of another model (behind `erinra reembed`)
     relay.rs             # Stdio-to-HTTP relay for shared daemon mode (bridges stdin/stdout to daemon's /mcp endpoint)
     mcp/                 # MCP server, stdio JSON-RPC, tool handlers (12 tools including context)
     db/                  # SQLite schema, queries, migrations, hybrid search + RRF merge (rusqlite + FTS5 + sqlite-vec)

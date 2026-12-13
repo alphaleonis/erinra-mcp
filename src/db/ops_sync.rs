@@ -146,6 +146,7 @@ impl Database {
 
         let emb_bytes = embedding_to_bytes(embedding);
         let tx = self.write_transaction()?;
+        self.check_embedding_model()?;
 
         // Only a decision made under the write lock takes account of every edit made before it.
         let action = match self.reconcile_memory(id, updated_at)? {

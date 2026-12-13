@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use crate::embedding::MockEmbedder;
+
 use super::{CREATE_METADATA_TABLE, Database, DbConfig, register_sqlite_vec};
 
 /// Creates a database file at schema version 1, with the embedding model of `config` and no
@@ -38,4 +40,16 @@ pub(crate) fn hold_write_lock_elsewhere(db: &mut Database, pending_sql: &str) {
                 .is_some_and(|conn| conn.execute_batch("COMMIT").is_ok())
         }))
         .unwrap();
+}
+
+/// Re-embeds the database file with another model, on a connection of its own.
+pub(crate) fn switch_model_elsewhere(path: &Path, (model, dimensions): (&str, u32)) {
+    let config = DbConfig {
+        embedding_model: model.into(),
+        embedding_dimensions: dimensions,
+        ..DbConfig::default()
+    };
+    let mut other = Database::open_for_reembed(path, &config).unwrap();
+    let embedder = MockEmbedder::new(dimensions);
+    crate::reembed::reembed(&mut other, &embedder, model, |_, _| {}).unwrap();
 }

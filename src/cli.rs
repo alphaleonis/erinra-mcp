@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use erinra::embedding::{Embedder, Reranker};
 use erinra::service::{MemoryService, ServiceConfig};
-use erinra::{config, db, embedding, mcp, sync, web};
+use erinra::{config, db, embedding, mcp, reembed, sync, web};
 
 /// Load the reranker model if enabled in config. Returns `None` when disabled.
 async fn load_reranker(
@@ -482,64 +482,25 @@ pub async fn reembed(
     })
     .await?
     .context("failed to initialize embedding model")?;
-    let dims = embedder.dimensions();
 
-    // Open DB without embedding verification (we're changing it).
     let db_config = db::DbConfig {
         busy_timeout_ms: config.database.busy_timeout,
+        embedding_dimensions: embedder.dimensions(),
+        embedding_model: model_name.clone(),
         max_content_size: config.store.max_content_size,
-        ..db::DbConfig::default()
     };
-    let db = db::Database::open_unverified(&db_path, &db_config)
+    let mut db = db::Database::open_for_reembed(&db_path, &db_config)
         .with_context(|| format!("failed to open database at {}", db_path.display()))?;
 
-    // If dimensions changed, recreate the vec0 table.
-    let old_dims: u32 = db
-        .get_metadata("embedding_dimensions")?
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    if old_dims != dims {
-        eprintln!("Dimension change ({old_dims} -> {dims}), recreating vector index...");
-        db.recreate_vec_table(dims)?;
-    }
+    eprintln!(
+        "Re-embedding memories with '{model_name}' ({} dims)...",
+        embedder.dimensions()
+    );
+    let count = reembed::reembed(&mut db, &embedder, &model_name, |done, total| {
+        eprint!("\r  {done}/{total} memories embedded");
+    })?;
 
-    let total = db.count_active_memories()?;
-    eprintln!("Re-embedding {total} memories with '{model_name}' ({dims} dims)...");
-
-    const BATCH_SIZE: u32 = 100;
-    let mut processed: u64 = 0;
-    let mut offset: u32 = 0;
-
-    loop {
-        let batch = db.fetch_memory_batch(BATCH_SIZE, offset)?;
-        if batch.is_empty() {
-            break;
-        }
-
-        let texts: Vec<&str> = batch.iter().map(|(_, c)| c.as_str()).collect();
-        let embeddings = embedder
-            .embed_documents(&texts)
-            .context("embedding failed")?;
-
-        for ((id, _), embedding) in batch.iter().zip(embeddings.iter()) {
-            db.update_embedding(id, embedding)?;
-        }
-
-        processed += batch.len() as u64;
-        eprint!("\r  {processed}/{total} memories re-embedded");
-
-        if (batch.len() as u32) < BATCH_SIZE {
-            break;
-        }
-        offset += BATCH_SIZE;
-    }
-    eprintln!();
-
-    // Update metadata to reflect the new model.
-    db.set_metadata("embedding_model", &model_name)?;
-    db.set_metadata("embedding_dimensions", &dims.to_string())?;
-
-    eprintln!("Done. {processed} memories re-embedded.");
+    eprintln!("\nDone. {count} memories re-embedded.");
     Ok(())
 }
 

@@ -18,6 +18,7 @@ fn db_error_to_response(e: DbError) -> axum::response::Response {
         DbError::DuplicateLink { .. } => (StatusCode::CONFLICT, e.to_string()),
         DbError::AlreadyArchived { .. } => (StatusCode::CONFLICT, e.to_string()),
         DbError::NotArchived { .. } => (StatusCode::CONFLICT, e.to_string()),
+        DbError::EmbeddingModelChanged => (StatusCode::CONFLICT, e.to_string()),
         DbError::Internal(e) => {
             tracing::error!("db error: {e:#}");
             (
@@ -595,6 +596,14 @@ mod tests {
             target_id: "b".into(),
             relation: "related_to".into(),
         });
+        let response = service_error_response(err);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn service_error_db_embedding_model_changed_maps_to_409() {
+        use crate::service::ServiceError;
+        let err = ServiceError::Db(DbError::EmbeddingModelChanged);
         let response = service_error_response(err);
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }

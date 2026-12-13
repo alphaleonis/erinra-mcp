@@ -6,20 +6,20 @@
 //! connection has no other open transaction. That is safe here, since each method closes its
 //! transaction before it returns.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 use uuid::Uuid;
 
-use super::Database;
 use super::error::{DbError, DbResult};
 use super::helpers::{
     archive_memory, build_base_filter, embedding_to_bytes, fill_projects_and_tags, insert_projects,
     insert_tags, map_link, map_memory_row,
 };
 use super::types::*;
+use super::{Database, EmbeddingModel};
 
 impl Database {
     // ── store ────────────────────────────────────────────────────────────
@@ -48,6 +48,7 @@ impl Database {
         let emb_bytes = embedding_to_bytes(p.embedding);
 
         let tx = self.write_transaction()?;
+        self.check_embedding_model()?;
 
         tx.execute(
             "INSERT INTO memories (id, content, type, embedding) VALUES (?1, ?2, ?3, ?4)",
@@ -123,6 +124,9 @@ impl Database {
         }
 
         let tx = self.write_transaction()?;
+        if p.embedding.is_some() {
+            self.check_embedding_model()?;
+        }
 
         // Verify the memory exists and is not archived.
         let archived_at: Option<Option<String>> = tx
@@ -565,6 +569,7 @@ impl Database {
         }
 
         let tx = self.write_transaction()?;
+        self.check_embedding_model()?;
 
         // Verify all sources exist and are not archived.
         for &source_id in p.source_ids {
@@ -968,8 +973,9 @@ impl Database {
 
     // ── reembed ──────────────────────────────────────────────────────────
 
-    /// Count all non-archived memories (for progress reporting).
-    pub fn count_active_memories(&self) -> DbResult<i64> {
+    /// Count all non-archived memories (used in tests).
+    #[cfg(test)]
+    pub(crate) fn count_active_memories(&self) -> DbResult<i64> {
         let count = self.conn().query_row(
             "SELECT COUNT(*) FROM memories WHERE archived_at IS NULL",
             [],
@@ -978,42 +984,53 @@ impl Database {
         Ok(count)
     }
 
-    /// Fetch a batch of (id, content) pairs for re-embedding.
-    /// Returns non-archived memories ordered by rowid, paginated by limit/offset.
-    pub fn fetch_memory_batch(&self, limit: u32, offset: u32) -> DbResult<Vec<(String, String)>> {
-        let mut stmt = self.conn().prepare(
-            "SELECT id, content FROM memories WHERE archived_at IS NULL \
-             ORDER BY rowid LIMIT ?1 OFFSET ?2",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![limit, offset], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut batch = Vec::new();
-        for row in rows {
-            batch.push(row?);
-        }
-        Ok(batch)
+    /// Returns the id and content of every memory, archived ones included.
+    pub(crate) fn memory_texts(&self) -> DbResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn()
+            .prepare("SELECT id, content FROM memories ORDER BY rowid")?;
+        let texts = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(texts)
     }
 
-    /// Update only the embedding for a memory (no content change, no updated_at bump).
-    /// Used by the reembed command.
-    pub fn update_embedding(&self, id: &str, embedding: &[f32]) -> DbResult<()> {
-        let emb_bytes = embedding_to_bytes(embedding);
+    /// Rebuilds the vector index for a model, replaces the embedding of every memory, and records
+    /// the model, all in one transaction. Returns the number of memories.
+    ///
+    /// `embeddings_for` runs under the write lock. It gets the id and content of every memory, and
+    /// returns an embedding for each content, keyed by that content.
+    pub(crate) fn replace_embeddings(
+        &mut self,
+        model: &str,
+        dimensions: u32,
+        embeddings_for: impl FnOnce(&[(String, String)]) -> Result<HashMap<String, Vec<f32>>>,
+    ) -> DbResult<usize> {
         let tx = self.write_transaction()?;
-        let updated = tx.execute(
-            "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND archived_at IS NULL",
-            rusqlite::params![emb_bytes, id],
-        )?;
-        if updated == 0 {
-            return Err(DbError::NotFound {
-                entity: "memory",
-                id: id.to_string(),
-            });
+        let memories = self.memory_texts()?;
+        let embeddings = embeddings_for(&memories)?;
+
+        // The index is rebuilt whatever its recorded dimensions are, because an interrupted
+        // `reembed` of Erinra v0.3.0 or earlier leaves an index that does not match them.
+        self.recreate_vec_table(dimensions)?;
+        {
+            // The triggers from migration_v3 fill the index.
+            let mut stmt = tx.prepare("UPDATE memories SET embedding = ?1 WHERE id = ?2")?;
+            for (id, content) in &memories {
+                let embedding = embeddings
+                    .get(content)
+                    .with_context(|| format!("no embedding for memory '{id}'"))?;
+                stmt.execute(rusqlite::params![embedding_to_bytes(embedding), id])?;
+            }
         }
-        // The vec0 index is replaced by the `memories_embeddings_update` trigger
-        // (migration_v3), which fires on `UPDATE OF embedding`.
+        self.set_metadata("embedding_model", model)?;
+        self.set_metadata("embedding_dimensions", &dimensions.to_string())?;
         tx.commit()?;
-        Ok(())
+        self.embedding_model = Some(EmbeddingModel {
+            name: model.to_string(),
+            dimensions,
+        });
+        Ok(memories.len())
     }
 
     // ── helpers ──────────────────────────────────────────────────────────
@@ -1036,7 +1053,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::db::DbConfig;
-    use crate::db::test_support::hold_write_lock_elsewhere;
+    use crate::db::test_support::{hold_write_lock_elsewhere, switch_model_elsewhere};
     use crate::embedding::{Embedder, MockEmbedder};
 
     fn test_db() -> Database {
@@ -1087,7 +1104,7 @@ mod tests {
 
         // Returns whether the operation wrote something.
         type Operation<'a> = &'a dyn Fn(&Database) -> DbResult<bool>;
-        let operations: [(&str, Operation); 13] = [
+        let operations: [(&str, Operation); 12] = [
             ("store", &|db| {
                 db.store(&StoreParams {
                     content: "new",
@@ -1134,9 +1151,6 @@ mod tests {
             ("unlink_by_endpoints", &|db| {
                 db.unlink_by_endpoints("source", "target", "related_to")
                     .map(|removed| removed == 1)
-            }),
-            ("update_embedding", &|db| {
-                db.update_embedding("source", &embedding).map(|()| true)
             }),
             ("import_memory", &|db| {
                 import(db, "imported", None).map(|action| action == ImportAction::Inserted)
@@ -2986,174 +3000,240 @@ mod tests {
         );
     }
 
-    // ── reembed tests ───────────────────────────────────────────────────
+    // ── model_changed tests ──────────────────────────────────────────────
 
-    #[test]
-    fn count_active_memories_excludes_archived() {
-        let db = test_db();
-        let emb = mock_embedder();
+    /// The name and dimensions of the models that the tests switch to from the default one.
+    const OTHER_MODELS: [(&str, u32); 2] = [("same-dimensions", 768), ("other-dimensions", 384)];
 
-        // Store two memories.
-        let id1 = db
-            .store(&StoreParams {
-                content: "memory one",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, "memory one"),
-            })
-            .unwrap();
-        db.store(&StoreParams {
-            content: "memory two",
+    fn import_row(db: &Database, id: &str, embedding: &[f32]) -> DbResult<ImportAction> {
+        db.import_memory(&ImportMemoryParams {
+            id,
+            content: "memory",
             memory_type: None,
             projects: &[],
             tags: &[],
-            links: &[],
-            embedding: &test_embedding(&emb, "memory two"),
+            created_at: "2026-01-01T00:00:00.000Z",
+            updated_at: "2026-01-01T00:00:00.000Z",
+            archived_at: None,
+            embedding,
         })
-        .unwrap();
-
-        assert_eq!(db.count_active_memories().unwrap(), 2);
-
-        db.archive(&id1).unwrap();
-        assert_eq!(db.count_active_memories().unwrap(), 1);
     }
 
-    #[test]
-    fn fetch_memory_batch_pagination() {
-        let db = test_db();
-        let emb = mock_embedder();
-
-        // Store 5 memories.
-        for i in 0..5 {
-            let content = format!("memory {i}");
-            db.store(&StoreParams {
-                content: &content,
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, &content),
-            })
-            .unwrap();
-        }
-
-        // Fetch in batches of 2.
-        let batch1 = db.fetch_memory_batch(2, 0).unwrap();
-        assert_eq!(batch1.len(), 2);
-
-        let batch2 = db.fetch_memory_batch(2, 2).unwrap();
-        assert_eq!(batch2.len(), 2);
-
-        let batch3 = db.fetch_memory_batch(2, 4).unwrap();
-        assert_eq!(batch3.len(), 1);
-
-        let batch4 = db.fetch_memory_batch(2, 6).unwrap();
-        assert!(batch4.is_empty());
+    /// Opens a file database with the memories `a` and `b`, in the state that an open process sees
+    /// after another one switched the model.
+    fn db_with_model_changed_elsewhere(dir: &tempfile::TempDir, model: (&str, u32)) -> Database {
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        import_row(&db, "a", &embedding).unwrap();
+        import_row(&db, "b", &embedding).unwrap();
+        switch_model_elsewhere(&path, model);
+        db
     }
 
-    #[test]
-    fn fetch_memory_batch_excludes_archived() {
-        let db = test_db();
-        let emb = mock_embedder();
-
-        let id = db
-            .store(&StoreParams {
-                content: "will be archived",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, "will be archived"),
-            })
-            .unwrap();
-        db.store(&StoreParams {
-            content: "stays active",
-            memory_type: None,
-            projects: &[],
-            tags: &[],
-            links: &[],
-            embedding: &test_embedding(&emb, "stays active"),
-        })
-        .unwrap();
-
-        db.archive(&id).unwrap();
-
-        let batch = db.fetch_memory_batch(100, 0).unwrap();
-        assert_eq!(batch.len(), 1);
-        assert_eq!(batch[0].1, "stays active");
-    }
+    type ModelOperation<'a> = (&'a str, &'a dyn Fn(&Database) -> DbResult<()>);
 
     #[test]
-    fn update_embedding_replaces_vector() {
-        let db = test_db();
-        let emb = mock_embedder();
-        let original_embedding = test_embedding(&emb, "original");
-
-        let id = db
-            .store(&StoreParams {
-                content: "original content",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &original_embedding,
-            })
-            .unwrap();
-
-        // Re-embed with a different vector.
-        let new_embedding = test_embedding(&emb, "completely different text");
-        db.update_embedding(&id, &new_embedding).unwrap();
-
-        // Verify the BLOB was updated.
-        let stored_blob: Vec<u8> = db
-            .conn()
-            .query_row(
-                "SELECT embedding FROM memories WHERE id = ?1",
-                [&id],
-                |row| row.get(0),
+    fn model_changed_rejects_operations_that_use_an_embedding() {
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        let update = |db: &Database, content: Option<&str>| {
+            db.update(
+                "a",
+                &UpdateParams {
+                    content,
+                    memory_type: FieldUpdate::NoChange,
+                    projects: None,
+                    tags: None,
+                    embedding: Some(&embedding),
+                },
             )
-            .unwrap();
-        let expected_bytes = embedding_to_bytes(&new_embedding);
-        assert_eq!(stored_blob, expected_bytes);
-
-        // Verify vec0 was updated (search should find it with new embedding).
-        let results = db.find_similar(&new_embedding, 1, &[], None).unwrap();
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0.id, id);
+            .map(drop)
+        };
+        let operations: [ModelOperation; 8] = [
+            ("store", &|db| {
+                db.store(&StoreParams {
+                    content: "new",
+                    memory_type: None,
+                    projects: &[],
+                    tags: &[],
+                    links: &[],
+                    embedding: &embedding,
+                })
+                .map(drop)
+            }),
+            ("update with content", &|db| update(db, Some("new"))),
+            ("update with only an embedding", &|db| update(db, None)),
+            ("merge", &|db| {
+                db.merge(&MergeParams {
+                    source_ids: &["a", "b"],
+                    content: "merged",
+                    memory_type: None,
+                    projects: &[],
+                    tags: &[],
+                    embedding: &embedding,
+                })
+                .map(drop)
+            }),
+            ("import of a new memory", &|db| {
+                import_row(db, "c", &embedding).map(drop)
+            }),
+            ("import of a known memory", &|db| {
+                import_row(db, "a", &embedding).map(drop)
+            }),
+            ("search", &|db| {
+                db.search(&SearchParams {
+                    query: "memory",
+                    query_embedding: &embedding,
+                    ..Default::default()
+                })
+                .map(drop)
+            }),
+            ("find_similar", &|db| {
+                db.find_similar(&embedding, 3, &[], None).map(drop)
+            }),
+        ];
+        for model in OTHER_MODELS {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db_with_model_changed_elsewhere(&dir, model);
+            let before = format!("{:?}", db.export_memories(None).unwrap());
+            for (name, operation) in operations {
+                match operation(&db) {
+                    Err(DbError::EmbeddingModelChanged) => {}
+                    other => panic!("{name} after a switch to {}: {other:?}", model.0),
+                }
+                assert!(db.conn().is_autocommit(), "{name} left a transaction open");
+            }
+            assert_eq!(format!("{:?}", db.export_memories(None).unwrap()), before);
+        }
     }
 
     #[test]
-    fn update_embedding_not_found() {
-        let db = test_db();
-        let emb = mock_embedder();
-        let embedding = test_embedding(&emb, "test");
-        let result = db.update_embedding("nonexistent", &embedding);
-        assert!(result.is_err());
+    fn model_changed_allows_operations_without_an_embedding() {
+        let operations: [ModelOperation; 10] = [
+            ("update", &|db| {
+                db.update(
+                    "a",
+                    &UpdateParams {
+                        content: None,
+                        memory_type: FieldUpdate::Set("fact"),
+                        projects: Some(&["project"]),
+                        tags: Some(&["tag"]),
+                        embedding: None,
+                    },
+                )
+                .map(drop)
+            }),
+            ("archive", &|db| db.archive("a").map(drop)),
+            ("unarchive", &|db| db.unarchive("a").map(drop)),
+            ("link", &|db| db.link("a", "b", "related_to").map(drop)),
+            ("unlink", &|db| {
+                db.unlink_by_endpoints("a", "b", "related_to").map(drop)
+            }),
+            ("get", &|db| db.get(&["a"]).map(drop)),
+            ("list", &|db| {
+                db.list(&ListParams {
+                    filter: FilterParams::default(),
+                    limit: 10,
+                    offset: 0,
+                    content_max_length: None,
+                })
+                .map(drop)
+            }),
+            ("discover", &|db| db.discover().map(drop)),
+            ("export", &|db| db.export_memories(None).map(drop)),
+            ("search by keyword only", &|db| {
+                db.search(&SearchParams {
+                    query: "memory",
+                    ..Default::default()
+                })
+                .map(drop)
+            }),
+        ];
+        for model in OTHER_MODELS {
+            let dir = tempfile::tempdir().unwrap();
+            let db = db_with_model_changed_elsewhere(&dir, model);
+            for (name, operation) in operations {
+                let result = operation(&db);
+                assert!(result.is_ok(), "{name}, {}: {result:?}", model.0);
+            }
+        }
+    }
+
+    /// The switch is committed while the import waits for the write lock.
+    #[test]
+    fn model_changed_while_a_write_waits_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("db.sqlite"), &DbConfig::default()).unwrap();
+        hold_write_lock_elsewhere(
+            &mut db,
+            "UPDATE metadata SET value = 'other' WHERE key = 'embedding_model'",
+        );
+
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        let result = import_row(&db, "a", &embedding);
+
+        assert!(matches!(result, Err(DbError::EmbeddingModelChanged)));
+    }
+
+    /// `reembed` rebuilds the index even for the same model, and other processes have that index
+    /// open.
+    #[test]
+    fn model_changed_back_or_not_changed_keeps_other_connections_working() {
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        let current = (DbConfig::default().embedding_model, 768);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        import_row(&db, "a", &embedding).unwrap();
+        for (i, elsewhere) in [None, Some(OTHER_MODELS[1])].into_iter().enumerate() {
+            assert!(
+                !db.find_similar(&embedding, 1, &[], None)
+                    .unwrap()
+                    .is_empty()
+            );
+            if let Some(model) = elsewhere {
+                switch_model_elsewhere(&path, model);
+            }
+            switch_model_elsewhere(&path, (&current.0, current.1));
+
+            let id = format!("after switch {i}");
+            import_row(&db, &id, &embedding).unwrap();
+
+            let similar = db.find_similar(&embedding, 10, &[], None).unwrap();
+            assert_eq!(similar.len(), i + 2);
+        }
     }
 
     #[test]
-    fn update_embedding_skips_archived() {
-        let db = test_db();
-        let emb = mock_embedder();
-        let embedding = test_embedding(&emb, "test");
+    fn model_changed_by_the_connection_itself_lets_it_continue() {
+        for (model, dimensions) in OTHER_MODELS {
+            let mut db = test_db();
+            let embedder = MockEmbedder::new(dimensions);
+            crate::reembed::reembed(&mut db, &embedder, model, |_, _| {}).unwrap();
 
-        let id = db
-            .store(&StoreParams {
-                content: "will be archived",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &embedding,
-            })
-            .unwrap();
-        db.archive(&id).unwrap();
+            let embedding = test_embedding(&embedder, "memory");
+            import_row(&db, "a", &embedding).unwrap();
 
-        let new_embedding = test_embedding(&emb, "new");
-        let result = db.update_embedding(&id, &new_embedding);
-        assert!(result.is_err());
+            let similar = db.find_similar(&embedding, 1, &[], None).unwrap();
+            assert_eq!(similar[0].0.id, "a");
+        }
+    }
+
+    /// A database from `open_unverified` does not know which model its caller uses.
+    #[test]
+    fn model_unknown_refuses_embeddings_but_not_other_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        import_row(&db, "a", &embedding).unwrap();
+
+        let db = Database::open_unverified(&path, &DbConfig::default()).unwrap();
+
+        let error = import_row(&db, "b", &embedding).unwrap_err();
+        assert!(!error.is_user_facing(), "{error}");
+        assert!(db.find_similar(&embedding, 1, &[], None).is_err());
+        db.archive("a").unwrap();
     }
 
     // ── embedding-storage invariant (erin-mgre) ──────────────────────────
@@ -3299,28 +3379,6 @@ mod tests {
             },
         )
         .unwrap();
-
-        assert_stores_agree(&db, &id, &new_embedding);
-    }
-
-    #[test]
-    fn stores_agree_after_reembed() {
-        let db = test_db();
-        let emb = mock_embedder();
-
-        let id = db
-            .store(&StoreParams {
-                content: "reembed me",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, "reembed me"),
-            })
-            .unwrap();
-
-        let new_embedding = test_embedding(&emb, "re-embedded vector");
-        db.update_embedding(&id, &new_embedding).unwrap();
 
         assert_stores_agree(&db, &id, &new_embedding);
     }

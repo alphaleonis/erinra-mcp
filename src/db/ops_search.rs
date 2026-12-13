@@ -29,6 +29,9 @@ impl Database {
         use super::search::{self, RankedItem};
 
         let tx = self.conn().unchecked_transaction()?;
+        if !p.query_embedding.is_empty() {
+            self.check_embedding_model()?;
+        }
 
         // ── Build filter clause ──────────────────────────────────────────
         // Encapsulated as a cohesive unit so each search path (vector post-filter,
@@ -317,6 +320,7 @@ impl Database {
         let exclude_set: HashSet<&str> = exclude_ids.iter().copied().collect();
 
         let tx = self.conn().unchecked_transaction()?;
+        self.check_embedding_model()?;
 
         // KNN search in vec0.
         let candidates: Vec<(String, f64)> = {

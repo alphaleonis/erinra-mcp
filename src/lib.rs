@@ -6,6 +6,7 @@ pub mod config;
 pub mod db;
 pub mod embedding;
 pub mod mcp;
+pub mod reembed;
 pub mod relay;
 pub mod service;
 pub mod sync;
