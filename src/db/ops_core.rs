@@ -1073,14 +1073,16 @@ mod tests {
             })
         };
         let import_link = |db: &Database, id: &str, relation: &str| {
-            db.import_link(&Link {
+            let link = Link {
                 id: id.into(),
                 source_id: "source".into(),
                 target_id: "target".into(),
                 relation: relation.into(),
                 created_at: T.into(),
                 content: None,
-            })
+            };
+            db.import_links(&[], &[link])
+                .map(|counts| counts.links_inserted == 1)
         };
 
         // Returns whether the operation wrote something.
@@ -1139,8 +1141,8 @@ mod tests {
             ("import_memory", &|db| {
                 import(db, "imported", None).map(|action| action == ImportAction::Inserted)
             }),
-            ("import_link", &|db| {
-                import_link(db, "l2", "supports").map(|action| action == ImportAction::Inserted)
+            ("import_links with a link", &|db| {
+                import_link(db, "l2", "supports")
             }),
             ("apply_tombstone to a memory", &|db| {
                 db.apply_tombstone(&Tombstone {
@@ -1150,13 +1152,15 @@ mod tests {
                     timestamp: T.into(),
                 })
             }),
-            ("apply_tombstone to a link", &|db| {
-                db.apply_tombstone(&Tombstone {
+            ("import_links with a tombstone", &|db| {
+                let tombstone = Tombstone {
                     entity_type: EntityType::Link,
                     entity_id: "l1".into(),
                     action: TombstoneAction::Deleted,
                     timestamp: T.into(),
-                })
+                };
+                db.import_links(&[tombstone], &[])
+                    .map(|counts| counts.tombstones_applied == 1)
             }),
         ];
 

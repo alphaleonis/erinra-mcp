@@ -14,7 +14,7 @@ impl Database {
     // ── tombstones ───────────────────────────────────────────────────────
 
     /// Create a tombstone entry directly (used in tests).
-    /// Production import uses `apply_tombstone` which handles conflict resolution.
+    /// Production import uses `apply_tombstone` and `import_links`, which handle conflict resolution.
     #[cfg(test)]
     pub fn create_tombstone(
         &self,
@@ -182,136 +182,188 @@ impl Database {
         Ok(action)
     }
 
-    /// Import a link. It is skipped when its ID already exists, when one of its memories does not,
-    /// or when this machine has a `deleted` tombstone for it.
+    /// Apply a file's link tombstones, then import its links.
     ///
-    /// A local link with the same source, target and relation but another ID conflicts with the
-    /// incoming link. The link with the later `created_at` wins, and the higher ID wins a tie, so
-    /// every machine keeps the same one. The losing ID gets a `deleted` tombstone, which also
-    /// removes that link on machines that have not seen the conflict.
-    pub fn import_link(&self, link: &Link) -> DbResult<ImportAction> {
-        let conn = self.conn();
+    /// All of it is one transaction, so a deleted link and its replacement change together for
+    /// other connections, and a failure leaves both as they were.
+    ///
+    /// A link is skipped when its ID already exists, when one of its memories does not, or when this
+    /// machine has a `deleted` tombstone for it. `insert_link` holds the rules for a link that
+    /// conflicts with a local one.
+    pub fn import_links(
+        &self,
+        tombstones: &[Tombstone],
+        links: &[Link],
+    ) -> DbResult<LinkImportCounts> {
+        let read = self.conn().unchecked_transaction()?;
+        let tx = if link_import_writes(&read, tombstones, links)? {
+            read.finish()?;
+            self.write_transaction()?
+        } else {
+            // In the snapshot of the check, `insert_link` skips every link, so it writes nothing.
+            read
+        };
 
-        // Check if link already exists.
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM links WHERE id = ?1)",
-            [&link.id],
-            |row| row.get(0),
-        )?;
-
-        if exists {
-            return Ok(ImportAction::Skipped);
+        let mut counts = LinkImportCounts::default();
+        for tombstone in tombstones {
+            counts.tombstones_applied += usize::from(follow_newest_tombstone(&tx, tombstone)?);
         }
-
-        // Verify both memory endpoints exist.
-        let source_exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
-            [&link.source_id],
-            |row| row.get(0),
-        )?;
-        let target_exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
-            [&link.target_id],
-            |row| row.get(0),
-        )?;
-
-        if !source_exists || !target_exists {
-            tracing::warn!(
-                link_id = link.id,
-                source_id = link.source_id,
-                target_id = link.target_id,
-                source_exists,
-                target_exists,
-                "import_link skipped: one or both endpoint memories do not exist"
-            );
-            return Ok(ImportAction::Skipped);
+        for link in links {
+            counts.links_inserted += usize::from(insert_link(&tx, link)?);
         }
-
-        let tx = self.write_transaction()?;
-
-        // A recreated link gets a new ID, so a deleted ID is never valid again.
-        if local_tombstone(&tx, EntityType::Link, &link.id)?.is_some() {
-            return Ok(ImportAction::Skipped);
-        }
-
-        let local: Option<(String, String)> = tx
-            .query_row(
-                "SELECT id, created_at FROM links \
-                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
-                [&link.source_id, &link.target_id, &link.relation],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((local_id, local_created_at)) = local {
-            // Another process imported this link after the check above.
-            if local_id == link.id {
-                return Ok(ImportAction::Skipped);
-            }
-            let incoming_wins = (&link.created_at, &link.id) > (&local_created_at, &local_id);
-            let losing_id = if incoming_wins { &local_id } else { &link.id };
-            tx.execute(
-                "INSERT INTO tombstones (entity_type, entity_id, action) \
-                 VALUES ('link', ?1, 'deleted') ON CONFLICT DO NOTHING",
-                [losing_id],
-            )?;
-            if !incoming_wins {
-                tx.commit()?;
-                return Ok(ImportAction::Skipped);
-            }
-            tx.execute("DELETE FROM links WHERE id = ?1", [&local_id])?;
-        }
-
-        tx.execute(
-            "INSERT INTO links (id, source_id, target_id, relation, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                link.id,
-                link.source_id,
-                link.target_id,
-                link.relation,
-                link.created_at
-            ],
-        )?;
         tx.commit()?;
-
-        Ok(ImportAction::Inserted)
+        Ok(counts)
     }
 
     /// Apply a tombstone: archive, unarchive or delete the entity, and record the tombstone.
     /// Returns whether the entity changed.
     ///
-    /// A local tombstone for the same entity that is as new or newer wins, the same tie rule
-    /// as `reconcile_memory`. The entity is then brought in line with the local tombstone, and the
-    /// incoming tombstone is not stored. `set_archive_state` holds the rules for a memory.
+    /// `follow_newest_tombstone` holds the rules. An import passes link tombstones to
+    /// `import_links` instead.
     pub fn apply_tombstone(&self, tombstone: &Tombstone) -> DbResult<bool> {
-        let entity_type_str = tombstone.entity_type.as_str();
-        let entity_id = tombstone.entity_id.as_str();
-
         let tx = self.write_transaction()?;
-
-        let local = local_tombstone(&tx, tombstone.entity_type, entity_id)?;
-        let (action, timestamp, incoming_wins) = match local {
-            Some((action, ts)) if ts.as_str() >= tombstone.timestamp.as_str() => {
-                (action, ts, false)
-            }
-            _ => (tombstone.action, tombstone.timestamp.clone(), true),
-        };
-
-        let changed = match tombstone.entity_type {
-            EntityType::Memory => set_archive_state(&tx, entity_id, action, &timestamp)?,
-            EntityType::Link => tx.execute("DELETE FROM links WHERE id = ?1", [entity_id])? > 0,
-        };
-
-        if incoming_wins {
-            tx.execute(
-                "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![entity_type_str, entity_id, action.as_str(), timestamp],
-            )?;
-        }
+        let changed = follow_newest_tombstone(&tx, tombstone)?;
         tx.commit()?;
         Ok(changed)
     }
+}
+
+fn link_exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM links WHERE id = ?1)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+fn memory_exists(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE id = ?1)",
+        [id],
+        |row| row.get(0),
+    )
+}
+
+/// Returns whether `import_links` needs the write lock. A file with no tombstones and no new links
+/// does not, so its import does not wait for other connections.
+fn link_import_writes(
+    conn: &Connection,
+    tombstones: &[Tombstone],
+    links: &[Link],
+) -> rusqlite::Result<bool> {
+    if !tombstones.is_empty() {
+        return Ok(true);
+    }
+    for link in links {
+        if !link_exists(conn, &link.id)?
+            && memory_exists(conn, &link.source_id)?
+            && memory_exists(conn, &link.target_id)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Inserts an imported link, unless one of the reasons that `import_links` gives to skip it applies.
+/// Returns whether it was inserted.
+///
+/// A local link with the same source, target and relation but another ID conflicts with the
+/// incoming link. The link with the later `created_at` wins, and the higher ID wins a tie, so
+/// every machine keeps the same one. The losing ID gets a `deleted` tombstone, which also
+/// removes that link on machines that have not seen the conflict.
+fn insert_link(conn: &Connection, link: &Link) -> rusqlite::Result<bool> {
+    if link_exists(conn, &link.id)? {
+        return Ok(false);
+    }
+
+    let source_exists = memory_exists(conn, &link.source_id)?;
+    let target_exists = memory_exists(conn, &link.target_id)?;
+    if !source_exists || !target_exists {
+        tracing::warn!(
+            link_id = link.id,
+            source_id = link.source_id,
+            target_id = link.target_id,
+            source_exists,
+            target_exists,
+            "link import skipped: one or both endpoint memories do not exist"
+        );
+        return Ok(false);
+    }
+
+    // A recreated link gets a new ID, so a deleted ID is never valid again.
+    if local_tombstone(conn, EntityType::Link, &link.id)?.is_some() {
+        return Ok(false);
+    }
+
+    let local: Option<(String, String)> = conn
+        .query_row(
+            "SELECT id, created_at FROM links \
+             WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+            [&link.source_id, &link.target_id, &link.relation],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((local_id, local_created_at)) = local {
+        let incoming_wins = (&link.created_at, &link.id) > (&local_created_at, &local_id);
+        let losing_id = if incoming_wins { &local_id } else { &link.id };
+        conn.execute(
+            "INSERT INTO tombstones (entity_type, entity_id, action) \
+             VALUES ('link', ?1, 'deleted') ON CONFLICT DO NOTHING",
+            [losing_id],
+        )?;
+        if !incoming_wins {
+            return Ok(false);
+        }
+        conn.execute("DELETE FROM links WHERE id = ?1", [&local_id])?;
+    }
+
+    conn.execute(
+        "INSERT INTO links (id, source_id, target_id, relation, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        [
+            &link.id,
+            &link.source_id,
+            &link.target_id,
+            &link.relation,
+            &link.created_at,
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Brings the entity in line with the newer of the incoming and the local tombstone, and records
+/// the incoming one when it wins. Returns whether the entity changed.
+///
+/// A local tombstone for the same entity that is as new or newer wins, the same tie rule
+/// as `reconcile_memory`. `set_archive_state` holds the rules for a memory.
+fn follow_newest_tombstone(conn: &Connection, tombstone: &Tombstone) -> rusqlite::Result<bool> {
+    let entity_id = tombstone.entity_id.as_str();
+
+    let local = local_tombstone(conn, tombstone.entity_type, entity_id)?;
+    let (action, timestamp, incoming_wins) = match local {
+        Some((action, ts)) if ts.as_str() >= tombstone.timestamp.as_str() => (action, ts, false),
+        _ => (tombstone.action, tombstone.timestamp.clone(), true),
+    };
+
+    let changed = match tombstone.entity_type {
+        EntityType::Memory => set_archive_state(conn, entity_id, action, &timestamp)?,
+        EntityType::Link => conn.execute("DELETE FROM links WHERE id = ?1", [entity_id])? > 0,
+    };
+
+    if incoming_wins {
+        conn.execute(
+            "INSERT OR REPLACE INTO tombstones (entity_type, entity_id, action, timestamp) \
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                tombstone.entity_type.as_str(),
+                entity_id,
+                action.as_str(),
+                timestamp
+            ],
+        )?;
+    }
+    Ok(changed)
 }
 
 /// Returns the action and timestamp of this machine's tombstone for the entity, or None when it
@@ -818,16 +870,26 @@ mod tests {
         }
     }
 
-    fn seed_link(db: &Database, id: &str, created_at: &str) -> ImportAction {
-        db.import_link(&Link {
+    fn link_between(id: &str, source: &str, target: &str, created_at: &str) -> Link {
+        Link {
             id: id.into(),
-            source_id: "source".into(),
-            target_id: "target".into(),
+            source_id: source.into(),
+            target_id: target.into(),
             relation: "related_to".into(),
             created_at: created_at.into(),
             content: None,
-        })
-        .unwrap()
+        }
+    }
+
+    fn seed_link(db: &Database, id: &str, created_at: &str) -> ImportAction {
+        import_one_link(db, link_between(id, "source", "target", created_at))
+    }
+
+    fn import_one_link(db: &Database, link: Link) -> ImportAction {
+        match db.import_links(&[], &[link]).unwrap().links_inserted {
+            0 => ImportAction::Skipped,
+            _ => ImportAction::Inserted,
+        }
     }
 
     #[test]
@@ -885,6 +947,94 @@ mod tests {
                 assert!(timestamp >= before, "{case}: {timestamp} < {before}");
             }
             assert_eq!(db.export_tombstones().unwrap().len(), 1, "{case}");
+        }
+    }
+
+    /// Each case starts with the memories `source` and `target`, and the link `l1` between them.
+    #[test]
+    fn import_links_boundary_cases() {
+        let l1 = || link_between("l1", "source", "target", T_LOCAL);
+        let older_l2 = || link_between("l2", "source", "target", T_OLDER);
+        let new = || link_between("new", "target", "source", T_LOCAL);
+        let no_memory = || link_between("no memory", "source", "missing", T_LOCAL);
+        // (case, IDs of the tombstones, links, tombstones applied, links inserted,
+        //  IDs of the links afterwards)
+        let cases = [
+            ("neither", vec![], vec![], 0, 0, vec!["l1"]),
+            ("only a tombstone", vec!["l1"], vec![], 1, 0, vec![]),
+            ("unknown tombstone", vec!["other"], vec![], 0, 0, vec!["l1"]),
+            (
+                "only links",
+                vec![],
+                vec![l1(), new()],
+                0,
+                1,
+                vec!["l1", "new"],
+            ),
+            (
+                "missing memory",
+                vec![],
+                vec![no_memory(), new()],
+                0,
+                1,
+                vec!["l1", "new"],
+            ),
+            (
+                "local link and its tombstone",
+                vec!["l1"],
+                vec![l1()],
+                1,
+                0,
+                vec![],
+            ),
+            (
+                "new link and its tombstone",
+                vec!["new"],
+                vec![new()],
+                0,
+                0,
+                vec!["l1"],
+            ),
+            (
+                "older replacement",
+                vec!["l1"],
+                vec![older_l2()],
+                1,
+                1,
+                vec!["l2"],
+            ),
+            (
+                "one ID for two links",
+                vec![],
+                vec![new(), link_between("new", "source", "source", T_LOCAL)],
+                0,
+                1,
+                vec!["l1", "new"],
+            ),
+        ];
+        for (case, deleted, links, tombstones_applied, links_inserted, want_ids) in cases {
+            let db = test_db();
+            seed_memory(&db, "source", T_CREATED, None);
+            seed_memory(&db, "target", T_CREATED, None);
+            seed_link(&db, "l1", T_LOCAL);
+            let tombstones: Vec<Tombstone> = deleted
+                .iter()
+                .map(|id| incoming(EntityType::Link, id, TombstoneAction::Deleted, T_NEWER))
+                .collect();
+
+            let counts = db.import_links(&tombstones, &links).unwrap();
+
+            let want_counts = LinkImportCounts {
+                tombstones_applied,
+                links_inserted,
+            };
+            assert_eq!(counts, want_counts, "{case}");
+            let links = db.export_links().unwrap();
+            let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
+            assert_eq!(ids, want_ids, "{case}");
+            let recorded = db.export_tombstones().unwrap();
+            let recorded: Vec<&str> = recorded.iter().map(|t| t.entity_id.as_str()).collect();
+            assert_eq!(recorded, deleted, "{case}");
         }
     }
 
@@ -953,6 +1103,29 @@ mod tests {
     }
 
     #[test]
+    fn import_links_takes_link_whose_memory_arrives_while_waiting_for_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let insert = "INSERT INTO memories (id, content) VALUES ('late', 'added elsewhere')";
+        let db = db_with_write_lock_held_elsewhere(&dir, insert);
+        let tombstone = incoming(
+            EntityType::Link,
+            "unrelated",
+            TombstoneAction::Deleted,
+            T_LOCAL,
+        );
+
+        let counts = db
+            .import_links(
+                &[tombstone],
+                &[link_between("l1", "source", "late", T_LOCAL)],
+            )
+            .unwrap();
+
+        assert_eq!(counts.links_inserted, 1);
+        assert_eq!(db.export_links().unwrap()[0].target_id, "late");
+    }
+
+    #[test]
     fn import_link_skips_link_that_another_connection_imports_first() {
         let dir = tempfile::tempdir().unwrap();
         let insert = format!(
@@ -1002,19 +1175,12 @@ mod tests {
             ("l3", "source", "missing"),
         ];
         for (id, source, target) in cases {
-            let action = db
-                .import_link(&Link {
-                    id: id.into(),
-                    source_id: source.into(),
-                    target_id: target.into(),
-                    relation: "related_to".into(),
-                    created_at: T_NEWER.into(),
-                    content: None,
-                })
-                .unwrap();
+            let action = import_one_link(&db, link_between(id, source, target, T_NEWER));
             assert_eq!(action, ImportAction::Skipped, "{id}");
             assert!(db.conn().is_autocommit(), "{id} left a transaction open");
         }
+        let counts = db.import_links(&[], &[]).unwrap();
+        assert_eq!(counts, LinkImportCounts::default());
         assert_eq!(db.export_links().unwrap().len(), 1);
         assert!(db.export_tombstones().unwrap().is_empty());
     }
@@ -1516,9 +1682,7 @@ mod tests {
         // Archiving leaves updated_at unchanged, so the memory import skips the row and the
         // tombstone carries the archive.
         import_all_memories(&src.export_memories(None).unwrap());
-        for link in src.export_links().unwrap() {
-            dst.import_link(&link).unwrap();
-        }
+        dst.import_links(&[], &src.export_links().unwrap()).unwrap();
         for tombstone in src.export_tombstones().unwrap() {
             dst.apply_tombstone(&tombstone).unwrap();
         }

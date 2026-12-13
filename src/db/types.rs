@@ -451,6 +451,13 @@ pub enum ImportAction {
     Skipped,
 }
 
+/// How many link tombstones and links an import applied. The others were skipped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkImportCounts {
+    pub tombstones_applied: usize,
+    pub links_inserted: usize,
+}
+
 /// Decision from reconciliation: what to do with an incoming memory during import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconcileDecision {

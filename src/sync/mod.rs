@@ -122,7 +122,7 @@ pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Re
 /// the skipped memory is then wasted.
 ///
 /// The import applies the file's link tombstones before its links, so a link that the file deletes
-/// never competes with its replacement in `import_link`.
+/// never competes with its replacement. `Database::import_links` does both in one transaction.
 pub fn import<F>(db: &Database, embed_batch: F, reader: &mut dyn Read) -> Result<ImportStats>
 where
     F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
@@ -212,38 +212,23 @@ where
         }
     }
 
-    // Phase 4: Apply link tombstones
-    apply_tombstones(db, &link_tombstones, &mut stats)?;
+    // Phase 4: Apply link tombstones and write links (after memories exist)
+    let counts = db.import_links(&link_tombstones, &deferred_links)?;
+    stats.tombstones_applied += counts.tombstones_applied;
+    stats.tombstones_skipped += link_tombstones.len() - counts.tombstones_applied;
+    stats.links_inserted += counts.links_inserted;
+    stats.links_skipped += deferred_links.len() - counts.links_inserted;
 
-    // Phase 5: Write links (after memories exist)
-    for l in &deferred_links {
-        let action = db.import_link(l)?;
-        match action {
-            ImportAction::Inserted => stats.links_inserted += 1,
-            ImportAction::Skipped => stats.links_skipped += 1,
-            ImportAction::Updated => {}
-        }
-    }
-
-    // Phase 6: Apply memory tombstones (after memories exist)
-    apply_tombstones(db, &memory_tombstones, &mut stats)?;
-
-    Ok(stats)
-}
-
-fn apply_tombstones(
-    db: &Database,
-    tombstones: &[Tombstone],
-    stats: &mut ImportStats,
-) -> Result<()> {
-    for t in tombstones {
+    // Phase 5: Apply memory tombstones (after memories exist)
+    for t in &memory_tombstones {
         if db.apply_tombstone(t)? {
             stats.tombstones_applied += 1;
         } else {
             stats.tombstones_skipped += 1;
         }
     }
-    Ok(())
+
+    Ok(stats)
 }
 
 #[cfg(test)]
@@ -1343,6 +1328,67 @@ mod tests {
         let mut too_small: &mut [u8] = &mut [0; 10];
         assert!(export(&db, &mut too_small, &ExportOptions::default()).is_err());
         assert!(db.conn().is_autocommit(), "after a failed write");
+    }
+
+    /// The import fails when it inserts the recreated link, so the second connection sees what the
+    /// import had committed by then.
+    #[test]
+    fn recreated_link_import_never_commits_deletion_without_replacement() {
+        let emb = mock_embedder();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        let other_connection = Database::open(&path, &DbConfig::default()).unwrap();
+        let (db_a, db_peer) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let old = db_a.link(&source, &target, "related_to").unwrap();
+        sync_into(&db_a, &db, &emb);
+        sync_into(&db_a, &db_peer, &emb);
+        db_a.unlink_by_id(&old.id).unwrap();
+        let recreated = db_a.link(&source, &target, "related_to").unwrap();
+        let file = export_file(&db_a);
+        db.conn()
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_links BEFORE INSERT ON main.links \
+                 BEGIN SELECT RAISE(ABORT, 'links rejected'); END",
+            )
+            .unwrap();
+
+        let result = import(
+            &db,
+            |texts| emb.embed_documents(texts),
+            &mut file.as_slice(),
+        );
+        assert!(result.unwrap_err().to_string().contains("links rejected"));
+        sync_into(&other_connection, &db_peer, &emb);
+
+        assert!(db.conn().is_autocommit(), "a transaction is still open");
+        assert_eq!(link_ids(&other_connection), [old.id.as_str()]);
+        assert_eq!(link_ids(&db_peer), [old.id.as_str()]);
+
+        db.conn()
+            .execute_batch("DROP TRIGGER reject_links")
+            .unwrap();
+        import_file(&db, &emb, &file);
+        assert_eq!(link_ids(&db), [recreated.id], "after a retry");
+    }
+
+    #[test]
+    fn import_counts_link_tombstones_for_unknown_links_as_skipped() {
+        let emb = mock_embedder();
+        let (db_a, db_c) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let synced = db_a.link(&source, &target, "related_to").unwrap();
+        sync_into(&db_a, &db_c, &emb);
+        let never_synced = ["supports", "caused_by"]
+            .map(|relation| db_a.link(&source, &target, relation).unwrap());
+        for link in never_synced.iter().chain([&synced]) {
+            db_a.unlink_by_id(&link.id).unwrap();
+        }
+
+        let stats = sync_into(&db_a, &db_c, &emb);
+
+        assert_eq!((stats.tombstones_applied, stats.tombstones_skipped), (1, 2));
     }
 
     #[test]
