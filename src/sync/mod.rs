@@ -38,22 +38,9 @@ pub struct MemoryRecord {
 
 // ── Export/Import options and stats ──────────────────────────────────
 
+#[derive(Default)]
 pub struct ExportOptions {
     pub since: Option<String>,
-    pub tombstone_retention_days: u32,
-    /// If true, purge old tombstones from DB after export.
-    /// Should be true for sync cycles, false for standalone export.
-    pub purge: bool,
-}
-
-impl Default for ExportOptions {
-    fn default() -> Self {
-        Self {
-            since: None,
-            tombstone_retention_days: 90,
-            purge: false,
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -101,18 +88,13 @@ pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Re
         count += 1;
     }
 
-    // Export tombstones (within retention window).
-    let tombstones = db.export_tombstones(opts.tombstone_retention_days)?;
+    // Export tombstones.
+    let tombstones = db.export_tombstones()?;
     for t in &tombstones {
         let record = SyncRecord::Tombstone(t.clone());
         serde_json::to_writer(&mut *writer, &record)?;
         writer.write_all(b"\n")?;
         count += 1;
-    }
-
-    // Purge old tombstones from DB if requested (sync cycles, not standalone export).
-    if opts.purge {
-        db.purge_old_tombstones(opts.tombstone_retention_days)?;
     }
 
     Ok(count)
@@ -721,7 +703,6 @@ mod tests {
         let mut buf_incr = Vec::new();
         let incr_opts = ExportOptions {
             since: Some(boundary.clone()),
-            ..ExportOptions::default()
         };
         let incr_count = export(&db, &mut buf_incr, &incr_opts).unwrap();
 
@@ -760,85 +741,6 @@ mod tests {
                 "old memory should not appear in incremental export if it has older timestamp"
             );
         }
-    }
-
-    #[test]
-    fn tombstone_retention_purge() {
-        let db = test_db();
-        let emb = mock_embedder();
-
-        // Store and archive a memory to create a tombstone.
-        let id = db
-            .store(&StoreParams {
-                content: "will be archived",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, "will be archived"),
-            })
-            .unwrap();
-        db.archive(&id).unwrap();
-
-        // With a large retention window (90 days), the tombstone should be exported.
-        let mut buf = Vec::new();
-        let opts = ExportOptions {
-            tombstone_retention_days: 90,
-            ..ExportOptions::default()
-        };
-        export(&db, &mut buf, &opts).unwrap();
-
-        let output = String::from_utf8(buf).unwrap();
-        let tombstone_count = output
-            .lines()
-            .filter(|line| line.contains("\"record_type\":\"tombstone\""))
-            .count();
-        assert_eq!(tombstone_count, 1, "recent tombstone should be included");
-
-        // Re-create the tombstone (it was purged by the previous export).
-        // Actually, with 90 day retention the tombstone is recent so it should still be in DB.
-        // Let's verify that purging with 0 days removes everything.
-
-        // First store and archive another to get a fresh tombstone.
-        let id2 = db
-            .store(&StoreParams {
-                content: "another archived",
-                memory_type: None,
-                projects: &[],
-                tags: &[],
-                links: &[],
-                embedding: &test_embedding(&emb, "another archived"),
-            })
-            .unwrap();
-        db.archive(&id2).unwrap();
-
-        // Export with 0-day retention and purge enabled: tombstone is "too old" even if just created
-        // because 0-day means only tombstones from the future would survive.
-        let mut buf2 = Vec::new();
-        let opts2 = ExportOptions {
-            tombstone_retention_days: 0,
-            purge: true, // enable purge for this test
-            ..ExportOptions::default()
-        };
-        export(&db, &mut buf2, &opts2).unwrap();
-
-        let output2 = String::from_utf8(buf2).unwrap();
-        let tombstone_count2 = output2
-            .lines()
-            .filter(|line| line.contains("\"record_type\":\"tombstone\""))
-            .count();
-        assert_eq!(
-            tombstone_count2, 0,
-            "0-day retention should exclude all tombstones"
-        );
-
-        // Verify the tombstones were also purged from the DB (purge=true).
-        let remaining = db.export_tombstones(9999).unwrap();
-        assert_eq!(
-            remaining.len(),
-            0,
-            "old tombstones should be purged from DB"
-        );
     }
 
     #[test]
@@ -980,13 +882,21 @@ mod tests {
 
     /// Export `from` in full and import the result into `to`.
     fn sync_into(from: &Database, to: &Database, emb: &MockEmbedder) -> ImportStats {
-        let mut buf = Vec::new();
-        export(from, &mut buf, &ExportOptions::default()).unwrap();
-        import(to, |texts| emb.embed_documents(texts), &mut buf.as_slice()).unwrap()
+        import_file(to, emb, &export_file(from))
+    }
+
+    fn export_file(db: &Database) -> Vec<u8> {
+        let mut file = Vec::new();
+        export(db, &mut file, &ExportOptions::default()).unwrap();
+        file
+    }
+
+    fn import_file(db: &Database, emb: &MockEmbedder, mut file: &[u8]) -> ImportStats {
+        import(db, |texts| emb.embed_documents(texts), &mut file).unwrap()
     }
 
     fn local_tombstone_action(db: &Database, id: &str) -> TombstoneAction {
-        db.export_tombstones(90)
+        db.export_tombstones()
             .unwrap()
             .into_iter()
             .find(|t| t.entity_id == id)
@@ -1278,10 +1188,128 @@ mod tests {
         }
     }
 
+    // Each of these lies more than 90 days in the past.
+    const T_OLD_CREATED: &str = "2020-01-01T00:00:00.000Z";
+    const T_OLD_ARCHIVE: &str = "2020-01-02T00:00:00.000Z";
+    const T_OLD_UNARCHIVE: &str = "2020-01-03T00:00:00.000Z";
+    const T_OLD_UNLINK: &str = "2020-01-04T00:00:00.000Z";
+
+    /// Store one memory whose timestamps are `T_OLD_CREATED`, and return its ID.
+    fn store_old_memory(db: &Database, emb: &MockEmbedder) -> String {
+        let id = db
+            .store(&StoreParams {
+                content: "an old memory",
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                links: &[],
+                embedding: &test_embedding(emb, "an old memory"),
+            })
+            .unwrap();
+        pin_time(
+            db,
+            "UPDATE memories SET created_at = ?1, updated_at = ?1",
+            T_OLD_CREATED,
+        );
+        id
+    }
+
+    /// Run an update that sets one row's timestamps to `ts`.
+    fn pin_time(db: &Database, sql: &str, ts: &str) {
+        assert_eq!(db.conn().execute(sql, [ts]).unwrap(), 1);
+    }
+
+    fn archive_at(db: &Database, id: &str, ts: &str) {
+        db.archive(id).unwrap();
+        pin_time(db, "UPDATE memories SET archived_at = ?1", ts);
+        pin_time(db, "UPDATE tombstones SET timestamp = ?1", ts);
+    }
+
+    fn unarchive_at(db: &Database, id: &str, ts: &str) {
+        db.unarchive(id).unwrap();
+        pin_time(db, "UPDATE memories SET updated_at = ?1", ts);
+        pin_time(db, "UPDATE tombstones SET timestamp = ?1", ts);
+    }
+
+    #[test]
+    fn old_tombstone_in_retired_machines_file_does_not_undo_later_unarchive() {
+        let emb = mock_embedder();
+        let (db_a, db_retired) = (test_db(), test_db());
+        let id = store_old_memory(&db_a, &emb);
+        sync_into(&db_a, &db_retired, &emb);
+        archive_at(&db_retired, &id, T_OLD_ARCHIVE);
+        let retired_file = export_file(&db_retired);
+        import_file(&db_a, &emb, &retired_file);
+        unarchive_at(&db_a, &id, T_OLD_UNARCHIVE);
+        let file_a = export_file(&db_a);
+
+        for (order, files) in [
+            ("retired first", [&retired_file, &file_a]),
+            ("retired last", [&file_a, &retired_file]),
+        ] {
+            let db_c = test_db();
+            for file in files {
+                import_file(&db_c, &emb, file);
+            }
+            let memory = &db_c.get(&[&id]).unwrap()[0].memory;
+            assert!(memory.archived_at.is_none(), "{order}");
+            assert_eq!(
+                local_tombstone_action(&db_c, &id),
+                TombstoneAction::Unarchived,
+                "{order}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_tombstone_keeps_retired_machines_file_from_restoring_deleted_link() {
+        let emb = mock_embedder();
+        let (db_a, db_retired) = (test_db(), test_db());
+        let [source, target] = store_endpoints(&db_a, &emb);
+        let link = db_a.link(&source, &target, "related_to").unwrap();
+        set_link_created_at(&db_a, &link.id, T_OLD_CREATED);
+        sync_into(&db_a, &db_retired, &emb);
+        let retired_file = export_file(&db_retired);
+        db_a.unlink_by_id(&link.id).unwrap();
+        pin_time(&db_a, "UPDATE tombstones SET timestamp = ?1", T_OLD_UNLINK);
+        let file_a = export_file(&db_a);
+
+        import_file(&db_a, &emb, &retired_file);
+        assert!(link_ids(&db_a).is_empty(), "machine that deleted the link");
+
+        for (order, files) in [
+            ("retired first", [&retired_file, &file_a]),
+            ("retired last", [&file_a, &retired_file]),
+        ] {
+            let db_c = test_db();
+            for file in files {
+                import_file(&db_c, &emb, file);
+            }
+            assert!(link_ids(&db_c).is_empty(), "{order}");
+        }
+    }
+
+    #[test]
+    fn old_tombstone_brings_archive_to_machine_that_was_offline() {
+        let emb = mock_embedder();
+        let (db_a, db_offline) = (test_db(), test_db());
+        let id = store_old_memory(&db_a, &emb);
+        sync_into(&db_a, &db_offline, &emb);
+        archive_at(&db_a, &id, T_OLD_ARCHIVE);
+
+        let stats = sync_into(&db_a, &db_offline, &emb);
+
+        // The import skips the row, because an archive does not change its `updated_at`.
+        assert_eq!(stats.memories_skipped, 1);
+        assert_eq!(stats.tombstones_applied, 1);
+        let memory = &db_offline.get(&[&id]).unwrap()[0].memory;
+        assert_eq!(memory.updated_at, T_OLD_CREATED);
+        assert_eq!(memory.archived_at.as_deref(), Some(T_OLD_ARCHIVE));
+    }
+
     #[test]
     fn machines_converge_on_newest_edit_when_tombstone_repair_unarchives() {
-        // Tombstones past the retention window are not exported, so the pinned times lie in
-        // the future.
+        // The pinned times lie in the future, after the `updated_at` that `store` sets.
         const T_ARCHIVE: &str = "2099-01-01T00:00:00.000Z";
         const T_UNARCHIVE: &str = "2099-01-02T00:00:00.000Z";
         const T_EDIT: &str = "2099-01-03T00:00:00.000Z";

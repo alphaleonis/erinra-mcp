@@ -99,19 +99,15 @@ impl Database {
         Ok(links)
     }
 
-    /// Export tombstones newer than max_age_days.
-    /// Sorted by timestamp ASC, entity_id ASC.
-    pub fn export_tombstones(&self, max_age_days: u32) -> DbResult<Vec<Tombstone>> {
+    /// Export all tombstones, whatever their age, sorted by timestamp ASC, entity_id ASC.
+    pub fn export_tombstones(&self) -> DbResult<Vec<Tombstone>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT entity_type, entity_id, action, timestamp \
-             FROM tombstones \
-             WHERE timestamp > strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1) \
-             ORDER BY timestamp ASC, entity_id ASC",
+             FROM tombstones ORDER BY timestamp ASC, entity_id ASC",
         )?;
-        let cutoff = format!("-{max_age_days} days");
         let rows: Vec<Tombstone> = stmt
-            .query_map([&cutoff], |row| {
+            .query_map([], |row| {
                 Ok(Tombstone {
                     entity_type: row.get(0)?,
                     entity_id: row.get(1)?,
@@ -121,16 +117,6 @@ impl Database {
             })?
             .collect::<Result<_, _>>()?;
         Ok(rows)
-    }
-
-    /// Delete tombstones older than max_age_days. Returns count deleted.
-    pub fn purge_old_tombstones(&self, max_age_days: u32) -> DbResult<usize> {
-        let cutoff = format!("-{max_age_days} days");
-        let deleted = self.conn().execute(
-            "DELETE FROM tombstones WHERE timestamp <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
-            [&cutoff],
-        )?;
-        Ok(deleted)
     }
 
     /// Read-only reconciliation: decide Insert/Update/Skip based on timestamp comparison.
@@ -314,7 +300,6 @@ impl Database {
             }
             let incoming_wins = (&link.created_at, &link.id) > (&local_created_at, &local_id);
             let losing_id = if incoming_wins { &local_id } else { &link.id };
-            // An existing tombstone keeps its timestamp, so it still expires on time.
             tx.execute(
                 "INSERT INTO tombstones (entity_type, entity_id, action) \
                  VALUES ('link', ?1, 'deleted') ON CONFLICT DO NOTHING",
@@ -400,7 +385,8 @@ fn local_tombstone(
 /// changed.
 ///
 /// A memory archived after the winning `unarchived` tombstone stays archived, because an imported
-/// row can bring an archive whose own tombstone a peer has already purged.
+/// row can bring an archive without its tombstone. Erinra v0.3.0 and earlier delete old tombstones,
+/// so a peer's file can hold such a row.
 fn set_archive_state(
     conn: &Connection,
     id: &str,
@@ -723,8 +709,8 @@ mod tests {
         }
     }
 
-    /// The memory's `archived_at` can be newer than every tombstone this machine has, because a
-    /// peer with a shorter retention stops exporting a tombstone before the archived row.
+    /// The memory's `archived_at` can be newer than every tombstone this machine has, as
+    /// `set_archive_state` explains.
     #[test]
     fn apply_tombstone_unarchive_against_archived_at() {
         use TombstoneAction::{Archived, Unarchived};
@@ -949,7 +935,7 @@ mod tests {
             } else {
                 assert!(timestamp >= before, "{case}: {timestamp} < {before}");
             }
-            assert_eq!(db.export_tombstones(36500).unwrap().len(), 1, "{case}");
+            assert_eq!(db.export_tombstones().unwrap().len(), 1, "{case}");
         }
     }
 
@@ -967,7 +953,7 @@ mod tests {
         let links = db.export_links(None).unwrap();
         let ids: Vec<&str> = links.iter().map(|l| l.id.as_str()).collect();
         assert_eq!(ids, ["live"]);
-        assert_eq!(db.export_tombstones(36500).unwrap().len(), 1);
+        assert_eq!(db.export_tombstones().unwrap().len(), 1);
     }
 
     /// Open a file-backed database with the memories `source` and `target`, while a second
@@ -1020,7 +1006,7 @@ mod tests {
         assert_eq!(action, ImportAction::Skipped);
         assert!(db.conn().is_autocommit(), "a transaction is still open");
         assert_eq!(db.export_links(None).unwrap().len(), 1);
-        assert!(db.export_tombstones(36500).unwrap().is_empty());
+        assert!(db.export_tombstones().unwrap().is_empty());
     }
 
     #[test]
@@ -1070,7 +1056,7 @@ mod tests {
             assert!(db.conn().is_autocommit(), "{id} left a transaction open");
         }
         assert_eq!(db.export_links(None).unwrap().len(), 1);
-        assert!(db.export_tombstones(36500).unwrap().is_empty());
+        assert!(db.export_tombstones().unwrap().is_empty());
     }
 
     #[test]
@@ -1082,7 +1068,7 @@ mod tests {
             .unwrap();
 
         // Export and verify we get Tombstone structs with correct fields.
-        let tombstones: Vec<Tombstone> = db.export_tombstones(90).unwrap();
+        let tombstones: Vec<Tombstone> = db.export_tombstones().unwrap();
         assert_eq!(tombstones.len(), 1);
         assert_eq!(tombstones[0].entity_type, EntityType::Memory);
         assert_eq!(tombstones[0].entity_id, "mem-abc");
@@ -1340,7 +1326,7 @@ mod tests {
         db.unarchive(&id).unwrap();
 
         // Export tombstones — this must NOT fail even though the action is 'unarchived'.
-        let tombstones = db.export_tombstones(90).unwrap();
+        let tombstones = db.export_tombstones().unwrap();
         assert_eq!(tombstones.len(), 1);
         assert_eq!(tombstones[0].entity_id, id);
         assert_eq!(tombstones[0].action, TombstoneAction::Unarchived);
@@ -1610,7 +1596,7 @@ mod tests {
         for link in src.export_links(None).unwrap() {
             dst.import_link(&link).unwrap();
         }
-        for tombstone in src.export_tombstones(90).unwrap() {
+        for tombstone in src.export_tombstones().unwrap() {
             dst.apply_tombstone(&tombstone).unwrap();
         }
 

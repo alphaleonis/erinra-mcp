@@ -296,7 +296,6 @@ export_interval = 900                # Seconds between periodic exports
 poll_interval = 0                    # 0 = filesystem watching, >0 = polling interval (seconds)
 restore_on_start = false             # Import peer exports before MCP server starts
 export_on_exit = false               # Run final export on shutdown
-tombstone_retention_days = 90        # Purge tombstones older than this at sync start and each sync export (days)
 ```
 
 | Env var | Config key |
@@ -309,7 +308,6 @@ tombstone_retention_days = 90        # Purge tombstones older than this at sync 
 | `ERINRA_SYNC_POLL_INTERVAL` | `sync.poll_interval` |
 | `ERINRA_SYNC_RESTORE_ON_START` | `sync.restore_on_start` |
 | `ERINRA_SYNC_EXPORT_ON_EXIT` | `sync.export_on_exit` |
-| `ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS` | `sync.tombstone_retention_days` |
 
 The `filename` template supports the following placeholders:
 
@@ -338,7 +336,7 @@ Erinra supports syncing memories between machines via a shared folder (e.g., Syn
 
 2. **Share the sync directory** between machines using Syncthing, Dropbox, or similar.
 
-3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). Tombstones propagate archives and deletes across machines.
+3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
 
 ## Shared Daemon
 

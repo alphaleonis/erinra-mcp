@@ -162,7 +162,7 @@ async fn main() -> Result<()> {
             } else {
                 config::Config::default()
             };
-            cli::init_tracing(&config.logging)?;
+            cli::init_tracing(&config)?;
 
             match cmd {
                 Command::Export {

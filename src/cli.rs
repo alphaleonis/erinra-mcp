@@ -63,7 +63,7 @@ pub async fn serve(
     let config = config::Config::load(data_dir, Some(&cli_overrides))
         .context("failed to load configuration")?;
 
-    init_tracing(&config.logging)?;
+    init_tracing(&config)?;
     tracing::debug!(?config, "loaded configuration");
 
     // Resolve the startup role from the typed discovery result. The decision is
@@ -132,8 +132,15 @@ pub async fn serve(
     // restore_on_start: import peer exports before MCP server starts
     if config.sync.enabled && config.sync.restore_on_start {
         if config.sync.sync_dir.exists() {
+            let filename = sync::background::resolve_filename(&config.sync.filename);
+            let own_filename = format!("{}.{}", filename, config.sync.format);
             let db_lock = db.lock().expect("db mutex poisoned");
-            match sync::background::restore_on_start(&db_lock, embedder.as_ref(), &config.sync) {
+            match sync::background::restore_from_peers(
+                &db_lock,
+                embedder.as_ref(),
+                &config.sync.sync_dir,
+                &own_filename,
+            ) {
                 Ok(outcome) => {
                     tracing::info!(
                         inserted = outcome.stats.memories_inserted,
@@ -269,11 +276,7 @@ pub fn export(
     let db = db::Database::open_unverified(&db_path, &db_config)
         .with_context(|| format!("failed to open database at {}", db_path.display()))?;
 
-    let opts = sync::ExportOptions {
-        since,
-        tombstone_retention_days: config.sync.tombstone_retention_days,
-        purge: false, // standalone export should not mutate DB
-    };
+    let opts = sync::ExportOptions { since };
 
     // Atomic write: write to temp file, then rename.
     let parent = output.parent().unwrap_or(Path::new("."));
@@ -440,14 +443,8 @@ pub async fn run_sync(data_dir: &Path, config: &config::Config, force: bool) -> 
     let export_filename = format!("{}.{}", filename, config.sync.format);
     let export_path = config.sync.sync_dir.join(&export_filename);
 
-    let opts = sync::ExportOptions {
-        since: None,
-        tombstone_retention_days: config.sync.tombstone_retention_days,
-        purge: true,
-    };
-
     // Serialize to bytes, optionally gzip, then write only if content changed.
-    let raw_bytes = sync::background::export_to_bytes(&db, &opts)?;
+    let raw_bytes = sync::background::export_to_bytes(&db, &sync::ExportOptions::default())?;
     let export_bytes = if config.sync.format.to_string().ends_with(".gz") {
         use flate2::write::GzEncoder;
         let mut gz = GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -944,11 +941,13 @@ pub async fn run_daemon(
     Ok(())
 }
 
-/// Initialize tracing subscriber with stderr output and optional file logging.
-pub fn init_tracing(config: &config::LoggingConfig) -> Result<()> {
+/// Initialize tracing subscriber with stderr output and optional file logging, then log the
+/// config's warning about settings without effect.
+pub fn init_tracing(config: &config::Config) -> Result<()> {
     use tracing_subscriber::prelude::*;
 
-    let env_filter = tracing_subscriber::EnvFilter::try_new(&config.log_level)
+    let logging = &config.logging;
+    let env_filter = tracing_subscriber::EnvFilter::try_new(&logging.log_level)
         .context("invalid log_level filter directive")?;
 
     let stderr_layer = tracing_subscriber::fmt::layer().with_writer(std::io::stderr);
@@ -957,7 +956,7 @@ pub fn init_tracing(config: &config::LoggingConfig) -> Result<()> {
         .with(env_filter)
         .with(stderr_layer);
 
-    if let Some(log_file) = &config.log_file {
+    if let Some(log_file) = &logging.log_file {
         let filename = log_file.file_name().ok_or_else(|| {
             anyhow::anyhow!("log_file path has no filename: {}", log_file.display())
         })?;
@@ -975,6 +974,10 @@ pub fn init_tracing(config: &config::LoggingConfig) -> Result<()> {
         registry.with(file_layer).init();
     } else {
         registry.init();
+    }
+
+    if let Some(warning) = config.ignored_settings_warning() {
+        tracing::warn!("{warning}");
     }
 
     Ok(())

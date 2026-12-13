@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 // ── TOML-deserializable config ──────────────────────────────────────────
 
@@ -21,6 +22,9 @@ pub struct Config {
     pub logging: LoggingConfig,
     pub sync: SyncConfig,
     pub web: WebConfig,
+    /// The settings that the user set although they have no effect, each with where it was set.
+    #[serde(skip)]
+    pub ignored_settings: Vec<&'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,8 +188,9 @@ pub struct SyncConfig {
     pub restore_on_start: bool,
     /// Run final export on shutdown.
     pub export_on_exit: bool,
-    /// Purge tombstones older than this when sync starts and at each sync export (days).
-    pub tombstone_retention_days: u32,
+    /// A setting without effect. The field keeps `deny_unknown_fields` from rejecting a config file
+    /// that has it.
+    pub tombstone_retention_days: Option<IgnoredAny>,
 }
 
 impl Default for SyncConfig {
@@ -206,7 +211,7 @@ impl Default for SyncConfig {
             poll_interval: 0,
             restore_on_start: false,
             export_on_exit: false,
-            tombstone_retention_days: 90,
+            tombstone_retention_days: None,
         }
     }
 }
@@ -271,6 +276,7 @@ impl Config {
         cli: Option<&CliOverrides>,
     ) -> Result<Self> {
         let mut config = Self::load_file(data_dir)?;
+        config.record_ignored_settings(&get_var);
         config.apply_env_overrides(get_var)?;
         if let Some(cli) = cli {
             config.apply_cli_overrides(cli);
@@ -278,6 +284,33 @@ impl Config {
         config.normalize();
         config.validate()?;
         Ok(config)
+    }
+
+    /// Fills `ignored_settings` from the parsed file and the environment.
+    fn record_ignored_settings(&mut self, get_var: impl Fn(&str) -> Option<String>) {
+        if self.sync.tombstone_retention_days.is_some() {
+            self.ignored_settings
+                .push("sync.tombstone_retention_days in config.toml");
+        }
+        if get_var("ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS").is_some() {
+            self.ignored_settings
+                .push("the environment variable ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS");
+        }
+    }
+
+    /// Returns a warning that names the settings without effect, or None when none is set.
+    ///
+    /// Log it once tracing is set up, which is after the config is loaded.
+    pub fn ignored_settings_warning(&self) -> Option<String> {
+        let verb = match self.ignored_settings.len() {
+            0 => return None,
+            1 => "has",
+            _ => "have",
+        };
+        Some(format!(
+            "{} {verb} no effect and can be removed",
+            self.ignored_settings.join(" and ")
+        ))
     }
 
     /// Load config from file only, without env overrides or validation.
@@ -362,7 +395,6 @@ impl Config {
 # poll_interval = {poll_interval}
 # restore_on_start = {restore_on_start}
 # export_on_exit = {export_on_exit}
-# tombstone_retention_days = {tombstone_retention_days}
 
 [web]
 # Web dashboard and daemon settings.
@@ -388,7 +420,6 @@ impl Config {
             poll_interval = defaults.sync.poll_interval,
             restore_on_start = defaults.sync.restore_on_start,
             export_on_exit = defaults.sync.export_on_exit,
-            tombstone_retention_days = defaults.sync.tombstone_retention_days,
             web_port = defaults.web.port,
             web_bind = defaults.web.bind,
         )
@@ -417,6 +448,7 @@ impl Config {
             logging,
             sync,
             web,
+            ignored_settings: _,
         } = self;
         embedding.validate()?;
         reranker.validate()?;
@@ -535,7 +567,7 @@ impl SyncConfig {
             poll_interval: _,
             restore_on_start: _,
             export_on_exit: _,
-            tombstone_retention_days,
+            tombstone_retention_days: _,
         } = self;
         anyhow::ensure!(
             sync_dir.is_absolute(),
@@ -544,10 +576,6 @@ impl SyncConfig {
         );
         anyhow::ensure!(!filename.is_empty(), "sync.filename must not be empty");
         anyhow::ensure!(*export_interval > 0, "sync.export_interval must be > 0");
-        anyhow::ensure!(
-            *tombstone_retention_days > 0,
-            "sync.tombstone_retention_days must be > 0"
-        );
         Ok(())
     }
 }
@@ -612,7 +640,6 @@ static ENV_OVERRIDES: &[EnvOverride] = &[
     env_override!("ERINRA_SYNC_POLL_INTERVAL" => sync.poll_interval),
     env_override!("ERINRA_SYNC_RESTORE_ON_START" => sync.restore_on_start),
     env_override!("ERINRA_SYNC_EXPORT_ON_EXIT" => sync.export_on_exit),
-    env_override!("ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS" => sync.tombstone_retention_days),
 ];
 
 /// Parses an environment variable's raw value into a config field's type.
@@ -717,7 +744,6 @@ mod tests {
         assert_eq!(config.sync.poll_interval, 0);
         assert!(!config.sync.restore_on_start);
         assert!(!config.sync.export_on_exit);
-        assert_eq!(config.sync.tombstone_retention_days, 90);
     }
 
     #[test]
@@ -789,7 +815,6 @@ export_interval = 600
 poll_interval = 30
 restore_on_start = true
 export_on_exit = true
-tombstone_retention_days = 30
 "#,
         )
         .unwrap();
@@ -814,7 +839,6 @@ tombstone_retention_days = 30
         assert_eq!(config.sync.poll_interval, 30);
         assert!(config.sync.restore_on_start);
         assert!(config.sync.export_on_exit);
-        assert_eq!(config.sync.tombstone_retention_days, 30);
     }
 
     #[test]
@@ -952,16 +976,6 @@ tombstone_retention_days = 30
         );
         config.sync.export_interval = 900;
 
-        config.sync.tombstone_retention_days = 0;
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("tombstone_retention_days")
-        );
-        config.sync.tombstone_retention_days = 90;
-
         config.sync.filename = "".to_string();
         assert!(
             config
@@ -989,7 +1003,6 @@ tombstone_retention_days = 30
                 "ERINRA_SYNC_POLL_INTERVAL" => Some("60".into()),
                 "ERINRA_SYNC_RESTORE_ON_START" => Some("true".into()),
                 "ERINRA_SYNC_EXPORT_ON_EXIT" => Some("true".into()),
-                "ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS" => Some("45".into()),
                 _ => None,
             })
             .unwrap();
@@ -1001,7 +1014,6 @@ tombstone_retention_days = 30
         assert_eq!(config.sync.poll_interval, 60);
         assert!(config.sync.restore_on_start);
         assert!(config.sync.export_on_exit);
-        assert_eq!(config.sync.tombstone_retention_days, 45);
     }
 
     #[test]
@@ -1298,7 +1310,6 @@ tombstone_retention_days = 30
         assert_eq!(config.sync.poll_interval, 0);
         assert!(!config.sync.restore_on_start);
         assert!(!config.sync.export_on_exit);
-        assert_eq!(config.sync.tombstone_retention_days, 90);
     }
 
     #[test]
@@ -1409,6 +1420,79 @@ threshold = 0.1
         assert_eq!(config.store.similar_limit, 5, "file over default");
         assert_eq!(config.logging.log_level, "debug", "env over file");
         assert_eq!(config.database.busy_timeout, 3000, "CLI over env");
+    }
+
+    /// Load a config file with these contents and this retention variable, and return the config's
+    /// warning about settings without effect.
+    fn retention_warning(toml: &str, env: Option<&str>) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.toml"), toml).unwrap();
+        let get_var = |key: &str| {
+            env.filter(|_| key == "ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS")
+                .map(String::from)
+        };
+        let config = Config::load_from(dir.path(), get_var, None)
+            .unwrap_or_else(|e| panic!("{toml:?} with {env:?} should load: {e:#}"));
+        config.ignored_settings_warning()
+    }
+
+    #[test]
+    fn retention_setting_in_file_loads_with_any_value_and_is_reported() {
+        for value in [
+            "30",
+            "0",
+            "-5",
+            "1.5",
+            "true",
+            "\"never\"",
+            "[1]",
+            "{ a = 1 }",
+        ] {
+            let toml = format!("[sync]\nenabled = true\ntombstone_retention_days = {value}\n");
+            assert_eq!(
+                retention_warning(&toml, None).as_deref(),
+                Some(
+                    "sync.tombstone_retention_days in config.toml has no effect and can be removed"
+                ),
+                "value {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_setting_in_env_loads_with_any_value_and_is_reported() {
+        for value in ["30", "0", "-5", "never", ""] {
+            assert_eq!(
+                retention_warning("", Some(value)).as_deref(),
+                Some(
+                    "the environment variable ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS has no effect \
+                     and can be removed"
+                ),
+                "value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retention_setting_in_file_and_env_gives_one_warning_that_names_both() {
+        let toml = "[sync]\ntombstone_retention_days = 30\n";
+        assert_eq!(
+            retention_warning(toml, Some("45")).as_deref(),
+            Some(
+                "sync.tombstone_retention_days in config.toml and \
+                 the environment variable ERINRA_SYNC_TOMBSTONE_RETENTION_DAYS \
+                 have no effect and can be removed"
+            )
+        );
+    }
+
+    #[test]
+    fn retention_setting_absent_gives_no_warning() {
+        assert_eq!(retention_warning("[sync]\nenabled = true\n", None), None);
+
+        let template = Config::default_config_toml();
+        assert!(!template.contains("retention"), "{template}");
+        assert_eq!(retention_warning(&template, None), None);
     }
 
     #[test]
