@@ -1,10 +1,9 @@
 //! Sync operations: JSONL export/import, tombstones, and conflict resolution.
 //!
-//! Uses `unchecked_transaction()` for the same reason as `ops_core` — see that module's
-//! doc comment for the full rationale (`Database` exposes `&self`, not `&mut self`).
+//! Write operations start with [`Database::write_transaction`], whose docs give the reason.
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::Database;
 use super::error::{DbError, DbResult};
@@ -144,16 +143,6 @@ impl Database {
     /// Import a memory via upsert: insert if new, update if remote is newer, skip otherwise.
     /// Returns the action taken.
     pub fn import_memory(&self, params: &ImportMemoryParams) -> DbResult<ImportAction> {
-        let decision = self.reconcile_memory(params.id, params.updated_at)?;
-        self.write_import_memory(params, decision)
-    }
-
-    /// Write a memory import with a pre-determined decision (no reconciliation query).
-    pub(crate) fn write_import_memory(
-        &self,
-        params: &ImportMemoryParams,
-        decision: ReconcileDecision,
-    ) -> DbResult<ImportAction> {
         let ImportMemoryParams {
             id,
             content,
@@ -175,60 +164,42 @@ impl Database {
             });
         }
 
-        match decision {
-            ReconcileDecision::Skip => Ok(ImportAction::Skipped),
-            ReconcileDecision::Insert => {
-                let emb_bytes = embedding_to_bytes(embedding);
-                let conn = self.conn();
-                let tx = conn.unchecked_transaction()?;
+        let emb_bytes = embedding_to_bytes(embedding);
+        let tx = self.write_transaction()?;
 
+        // Only a decision made under the write lock takes account of every edit made before it.
+        let action = match self.reconcile_memory(id, updated_at)? {
+            ReconcileDecision::Skip => return Ok(ImportAction::Skipped),
+            ReconcileDecision::Insert => {
                 tx.execute(
                     "INSERT INTO memories (id, content, type, created_at, updated_at, archived_at, embedding) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![id, content, memory_type, created_at, updated_at, archived_at, emb_bytes],
                 )?;
-
-                insert_projects(&tx, id, projects)?;
-                insert_tags(&tx, id, tags)?;
-
-                // The embedding BLOB was written inline in the INSERT above; the vec0
-                // index is populated by the `memories_embeddings_insert` trigger
-                // (migration_v3).
-
-                follow_local_tombstone(&tx, id)?;
-                tx.commit()?;
-                Ok(ImportAction::Inserted)
+                ImportAction::Inserted
             }
             ReconcileDecision::Update => {
-                let emb_bytes = embedding_to_bytes(embedding);
-                let conn = self.conn();
-                let tx = conn.unchecked_transaction()?;
-
-                let rows = tx.execute(
+                tx.execute(
                     "UPDATE memories SET content = ?1, type = ?2, \
                      updated_at = ?3, archived_at = ?4, \
                      embedding = ?5 WHERE id = ?6",
                     rusqlite::params![content, memory_type, updated_at, archived_at, emb_bytes, id],
                 )?;
-                if rows == 0 {
-                    tx.commit()?;
-                    return Ok(ImportAction::Skipped);
-                }
-
                 tx.execute("DELETE FROM memory_projects WHERE memory_id = ?1", [id])?;
                 tx.execute("DELETE FROM tags WHERE memory_id = ?1", [id])?;
-                insert_projects(&tx, id, projects)?;
-                insert_tags(&tx, id, tags)?;
-
-                // The embedding BLOB was written in the UPDATE above; the vec0 index is
-                // replaced by the `memories_embeddings_update` trigger (migration_v3),
-                // which fires on `UPDATE OF embedding`.
-
-                follow_local_tombstone(&tx, id)?;
-                tx.commit()?;
-                Ok(ImportAction::Updated)
+                ImportAction::Updated
             }
-        }
+        };
+
+        insert_projects(&tx, id, projects)?;
+        insert_tags(&tx, id, tags)?;
+
+        // The triggers from migration_v3 derive the vec0 index from the embedding BLOB, so it needs
+        // no write here.
+
+        follow_local_tombstone(&tx, id)?;
+        tx.commit()?;
+        Ok(action)
     }
 
     /// Import a link. It is skipped when its ID already exists, when one of its memories does not,
@@ -276,9 +247,7 @@ impl Database {
             return Ok(ImportAction::Skipped);
         }
 
-        // After the read below, a deferred transaction would fail at its first write, without
-        // waiting for `busy_timeout`, while another connection holds the write lock.
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let tx = self.write_transaction()?;
 
         // A recreated link gets a new ID, so a deleted ID is never valid again.
         if local_tombstone(&tx, EntityType::Link, &link.id)?.is_some() {
@@ -338,8 +307,7 @@ impl Database {
         let entity_type_str = tombstone.entity_type.as_str();
         let entity_id = tombstone.entity_id.as_str();
 
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         let local = local_tombstone(&tx, tombstone.entity_type, entity_id)?;
         let (action, timestamp, incoming_wins) = match local {
@@ -437,6 +405,7 @@ fn follow_local_tombstone(conn: &Connection, id: &str) -> rusqlite::Result<()> {
 mod tests {
     use super::*;
     use crate::db::DbConfig;
+    use crate::db::test_support::hold_write_lock_elsewhere;
     use crate::embedding::{Embedder, MockEmbedder};
 
     fn test_db() -> Database {
@@ -956,29 +925,40 @@ mod tests {
         assert_eq!(db.export_tombstones().unwrap().len(), 1);
     }
 
-    /// Open a file-backed database with the memories `source` and `target`, while a second
-    /// connection holds the write lock with `pending_sql` uncommitted.
-    ///
-    /// The second connection commits when the database first waits for the lock. A statement that
-    /// fails without waiting therefore never sees the lock released.
+    /// Open a file-backed database with the memories `source` and `target`, then hold its write
+    /// lock as `hold_write_lock_elsewhere` does.
     fn db_with_write_lock_held_elsewhere(dir: &tempfile::TempDir, pending_sql: &str) -> Database {
-        let path = dir.path().join("db.sqlite");
-        let mut db = Database::open(&path, &DbConfig::default()).unwrap();
+        let mut db = Database::open(&dir.path().join("db.sqlite"), &DbConfig::default()).unwrap();
         seed_memory(&db, "source", T_CREATED, None);
         seed_memory(&db, "target", T_CREATED, None);
-
-        let holder = rusqlite::Connection::open(&path).unwrap();
-        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-        holder.execute_batch(pending_sql).unwrap();
-        let mut holder = Some(holder);
-        db.conn
-            .busy_handler(Some(move |_attempt| {
-                holder
-                    .take()
-                    .is_some_and(|conn| conn.execute_batch("COMMIT").is_ok())
-            }))
-            .unwrap();
+        hold_write_lock_elsewhere(&mut db, pending_sql);
         db
+    }
+
+    #[test]
+    fn import_memory_accepts_concurrent_edit_that_inserts_it_first() {
+        use ImportAction::{Skipped, Updated};
+        // (updated_at of the row inserted first, expected action, expected content)
+        let cases = [
+            (T_OLDER, Updated, "incoming"),
+            (T_LOCAL, Skipped, "inserted first"),
+            (T_NEWER, Skipped, "inserted first"),
+        ];
+        for (updated_at, want_action, want_content) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let insert = format!(
+                "INSERT INTO memories (id, content, updated_at) \
+                 VALUES ('m1', 'inserted first', '{updated_at}')"
+            );
+            let db = db_with_write_lock_held_elsewhere(&dir, &insert);
+
+            let action = import_row(&db, "m1", "incoming", T_LOCAL, None);
+
+            assert_eq!(action, want_action, "inserted at {updated_at}");
+            assert!(db.conn().is_autocommit(), "a transaction is still open");
+            let memory = &db.get(&["m1"]).unwrap()[0].memory;
+            assert_eq!(memory.content, want_content, "inserted at {updated_at}");
+        }
     }
 
     #[test]
@@ -1196,41 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn write_import_memory_inserts_new_memory() {
-        let db = test_db();
-        let emb = mock_embedder();
-        let embedding = test_embedding(&emb, "brand new memory");
-
-        let action = db
-            .write_import_memory(
-                &ImportMemoryParams {
-                    id: "write-1",
-                    content: "brand new memory",
-                    memory_type: Some("fact"),
-                    projects: &["proj-a"],
-                    tags: &["rust", "test"],
-                    created_at: "2026-01-01T00:00:00.000000Z",
-                    updated_at: "2026-01-01T00:00:00.000000Z",
-                    archived_at: None,
-                    embedding: &embedding,
-                },
-                ReconcileDecision::Insert,
-            )
-            .unwrap();
-
-        assert_eq!(action, ImportAction::Inserted);
-
-        let results = db.get(&["write-1"]).unwrap();
-        assert_eq!(results.len(), 1);
-        let m = &results[0].memory;
-        assert_eq!(m.content, "brand new memory");
-        assert_eq!(m.memory_type.as_deref(), Some("fact"));
-        assert_eq!(m.projects, vec!["proj-a"]);
-        assert_eq!(m.tags, vec!["rust", "test"]);
-    }
-
-    #[test]
-    fn write_import_memory_updates_existing_memory() {
+    fn import_memory_updates_existing_memory() {
         let db = test_db();
         let emb = mock_embedder();
         let embedding_old = test_embedding(&emb, "old content");
@@ -1249,23 +1195,20 @@ mod tests {
         })
         .unwrap();
 
-        // Now update via write_import_memory with Update decision.
+        // Now import a newer version.
         let embedding_new = test_embedding(&emb, "updated content");
         let action = db
-            .write_import_memory(
-                &ImportMemoryParams {
-                    id: "write-2",
-                    content: "updated content",
-                    memory_type: Some("pattern"),
-                    projects: &["proj-b"],
-                    tags: &["new"],
-                    created_at: "2026-01-01T00:00:00.000000Z",
-                    updated_at: "2026-06-01T00:00:00.000000Z",
-                    archived_at: None,
-                    embedding: &embedding_new,
-                },
-                ReconcileDecision::Update,
-            )
+            .import_memory(&ImportMemoryParams {
+                id: "write-2",
+                content: "updated content",
+                memory_type: Some("pattern"),
+                projects: &["proj-b"],
+                tags: &["new"],
+                created_at: "2026-01-01T00:00:00.000000Z",
+                updated_at: "2026-06-01T00:00:00.000000Z",
+                archived_at: None,
+                embedding: &embedding_new,
+            })
             .unwrap();
 
         assert_eq!(action, ImportAction::Updated);

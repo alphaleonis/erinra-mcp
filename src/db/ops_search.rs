@@ -1,10 +1,11 @@
 //! Search operations: hybrid vector + FTS5 search and cosine similarity.
 //!
-//! Uses `unchecked_transaction()` for the same reason as `ops_core` — see that module's
-//! doc comment for the full rationale (`Database` exposes `&self`, not `&mut self`).
+//! Both operations read in an `unchecked_transaction()`, as the `ops_core` module docs explain.
+//! `search` then updates the access fields in a [`Database::write_transaction`] of its own.
 
 use std::collections::{HashMap, HashSet};
 
+use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 
 use super::Database;
@@ -20,6 +21,10 @@ impl Database {
     /// Combines vector similarity search (via sqlite-vec) with full-text keyword
     /// search (via FTS5), merges results using Reciprocal Rank Fusion, applies
     /// filters, updates access tracking, and returns results with links.
+    ///
+    /// The returned memories carry their updated access fields. When that update fails, such as
+    /// when another connection keeps the write lock for longer than `busy_timeout`, the search logs
+    /// a warning and returns the access fields it read.
     pub fn search(&self, p: &SearchParams) -> DbResult<SearchResult> {
         use super::search::{self, RankedItem};
 
@@ -179,21 +184,6 @@ impl Database {
         let placeholders = vec!["?"; hit_ids.len()].join(",");
         let id_values: Vec<Value> = hit_ids.iter().map(|id| Value::Text(id.clone())).collect();
 
-        // ── Update access tracking ───────────────────────────────────────
-        // Runs before the SELECT so returned Memory structs reflect the
-        // post-access values (access_count incremented, last_accessed_at set).
-        {
-            let mut stmt = tx.prepare(
-                "UPDATE memories SET \
-                     last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
-                     access_count = access_count + 1 \
-                 WHERE id = ?",
-            )?;
-            for id in &hit_ids {
-                stmt.execute([id])?;
-            }
-        }
-
         let sql = format!(
             "SELECT m.id, m.content, m.type, m.created_at, m.updated_at, \
                     m.archived_at, m.last_accessed_at, m.access_count \
@@ -237,6 +227,11 @@ impl Database {
 
         tx.commit()?;
 
+        // Runs after the read transaction, so a search never holds the write lock while it reranks.
+        if let Err(e) = self.record_access(&mut memories) {
+            tracing::warn!("search could not update access tracking: {e:#}");
+        }
+
         // ── Assemble results in RRF score order ──────────────────────────
         memories.sort_by(|a, b| {
             let sa = score_map.get(a.id.as_str()).copied().unwrap_or(0.0);
@@ -268,6 +263,37 @@ impl Database {
             .collect();
 
         Ok(SearchResult { results, total })
+    }
+
+    /// Counts an access to each memory, and updates its access fields to the stored values.
+    ///
+    /// A memory that no longer exists keeps its fields. After an error, every memory does.
+    fn record_access(&self, memories: &mut [Memory]) -> DbResult<()> {
+        let tx = self.write_transaction()?;
+        let mut recorded: Vec<Option<(Option<String>, i64)>> = Vec::with_capacity(memories.len());
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE memories SET \
+                     last_accessed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), \
+                     access_count = access_count + 1 \
+                 WHERE id = ? RETURNING last_accessed_at, access_count",
+            )?;
+            for memory in memories.iter() {
+                let fields = stmt
+                    .query_row([&memory.id], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()?;
+                recorded.push(fields);
+            }
+        }
+        tx.commit()?;
+
+        for (memory, fields) in memories.iter_mut().zip(recorded) {
+            if let Some((last_accessed_at, access_count)) = fields {
+                memory.last_accessed_at = last_accessed_at;
+                memory.access_count = access_count;
+            }
+        }
+        Ok(())
     }
 
     // ── find_similar ─────────────────────────────────────────────────────
@@ -457,6 +483,7 @@ fn rerank_candidates(
 mod tests {
     use super::*;
     use crate::db::DbConfig;
+    use crate::db::test_support::hold_write_lock_elsewhere;
     use crate::embedding::{Embedder, MockEmbedder};
 
     fn test_db() -> Database {
@@ -693,13 +720,92 @@ mod tests {
             .iter()
             .find(|h| h.memory.id == ids[0])
             .expect("expected ids[0] in search results to verify access tracking");
-        // The returned SearchHit should reflect post-access values (UPDATE runs before SELECT).
+        // The returned SearchHit should reflect post-access values.
         assert_eq!(hit.memory.access_count, 1);
         assert!(hit.memory.last_accessed_at.is_some());
         // Verify via a separate get() that the database state is also correct.
         let after = db.get(&[&ids[0]]).unwrap();
         assert_eq!(after[0].memory.access_count, 1);
         assert!(after[0].memory.last_accessed_at.is_some());
+    }
+
+    /// Searches with a query whose results include the first memory of `seed_search_db`.
+    fn search_for_rust_errors(db: &Database, emb: &MockEmbedder) -> DbResult<SearchResult> {
+        db.search(&SearchParams {
+            query: "Rust error handling",
+            query_embedding: &emb.embed_query("Rust error handling").unwrap(),
+            ..Default::default()
+        })
+    }
+
+    fn memory_in(result: &SearchResult, id: &str) -> Memory {
+        let hit = result.results.iter().find(|h| h.memory.id == id);
+        hit.expect("the memory must be in the results")
+            .memory
+            .clone()
+    }
+
+    #[test]
+    fn search_waits_for_write_lock_of_another_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("db.sqlite"), &DbConfig::default()).unwrap();
+        let emb = mock_embedder();
+        let ids = seed_search_db(&db, &emb);
+        hold_write_lock_elsewhere(&mut db, "");
+
+        let result = search_for_rust_errors(&db, &emb).unwrap();
+
+        let returned = memory_in(&result, &ids[0]);
+        assert_eq!(returned.access_count, 1);
+        assert!(returned.last_accessed_at.is_some());
+        let stored = &db.get(&[&ids[0]]).unwrap()[0].memory;
+        assert_eq!(stored.access_count, 1);
+        assert_eq!(stored.last_accessed_at, returned.last_accessed_at);
+    }
+
+    #[test]
+    fn search_returns_results_when_access_tracking_cannot_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path, &DbConfig::default()).unwrap();
+        let emb = mock_embedder();
+        let ids = seed_search_db(&db, &emb);
+        let first = memory_in(&search_for_rust_errors(&db, &emb).unwrap(), &ids[0]);
+        assert_eq!(first.access_count, 1);
+        let holder = rusqlite::Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+
+        let second = memory_in(&search_for_rust_errors(&db, &emb).unwrap(), &ids[0]);
+
+        assert_eq!(second.access_count, first.access_count);
+        assert_eq!(second.last_accessed_at, first.last_accessed_at);
+        assert!(db.conn().is_autocommit(), "a transaction is still open");
+        let stored = &db.get(&[&ids[0]]).unwrap()[0].memory;
+        assert_eq!(stored.access_count, first.access_count);
+    }
+
+    #[test]
+    fn search_access_tracking_accepts_memories_changed_while_it_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("db.sqlite"), &DbConfig::default()).unwrap();
+        let emb = mock_embedder();
+        let ids = seed_search_db(&db, &emb);
+        let (removed, accessed) = (&ids[0], &ids[3]);
+        let pending = format!(
+            "DELETE FROM tags WHERE memory_id = '{removed}'; \
+             DELETE FROM memory_projects WHERE memory_id = '{removed}'; \
+             DELETE FROM memories WHERE id = '{removed}'; \
+             UPDATE memories SET access_count = 7 WHERE id = '{accessed}'"
+        );
+        hold_write_lock_elsewhere(&mut db, &pending);
+
+        let result = search_for_rust_errors(&db, &emb).unwrap();
+
+        let returned = memory_in(&result, removed);
+        assert_eq!(returned.access_count, 0);
+        assert!(returned.last_accessed_at.is_none());
+        assert_eq!(memory_in(&result, accessed).access_count, 8);
     }
 
     #[test]

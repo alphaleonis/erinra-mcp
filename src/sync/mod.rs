@@ -108,9 +108,9 @@ pub fn export(db: &Database, writer: &mut dyn Write, opts: &ExportOptions) -> Re
 ///
 /// Uses a multi-phase pipeline to enable batch embedding (significantly faster than
 /// per-record embedding). Phase 1 reconciliation filters skips before the expensive
-/// embedding step. Phase 3 uses atomic import_memory() which re-validates inside
-/// its transaction, so concurrent modifications are handled safely (at worst, a
-/// memory that was embedded turns out to be skipped — wasted compute, not data loss).
+/// embedding step. Phase 3 calls import_memory(), which decides again under the write lock,
+/// so a newer edit that another process commits in the meantime is kept. The embedding of
+/// the skipped memory is then wasted.
 pub fn import<F>(db: &Database, embed_batch: F, reader: &mut dyn Read) -> Result<ImportStats>
 where
     F: Fn(&[&str]) -> Result<Vec<Vec<f32>>>,
@@ -225,6 +225,7 @@ where
 mod tests {
     use super::*;
     use crate::db::DbConfig;
+    use crate::db::test_support::hold_write_lock_elsewhere;
     use crate::db::types::{StoreParams, TombstoneAction};
     use crate::embedding::{Embedder, MockEmbedder};
 
@@ -279,6 +280,42 @@ mod tests {
         assert_eq!(m.content, "closures are great");
         assert_eq!(m.memory_type.as_deref(), Some("fact"));
         assert_eq!(m.projects, vec!["test"]);
+    }
+
+    #[test]
+    fn import_keeps_newer_concurrent_edit_and_counts_the_row_as_skipped() {
+        let row = |content: &str, updated_at: &str| {
+            serde_json::to_vec(&SyncRecord::Memory(MemoryRecord {
+                id: "m1".into(),
+                content: content.into(),
+                memory_type: None,
+                projects: vec![],
+                tags: vec![],
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: updated_at.into(),
+                archived_at: None,
+            }))
+            .unwrap()
+        };
+        let emb = mock_embedder();
+        let import_row = |db: &Database, row: Vec<u8>| {
+            import(db, |texts| emb.embed_documents(texts), &mut row.as_slice()).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("db.sqlite"), &DbConfig::default()).unwrap();
+        import_row(&db, row("original", "2026-01-01T00:00:00.000Z"));
+        hold_write_lock_elsewhere(
+            &mut db,
+            "UPDATE memories SET content = 'edited here', \
+             updated_at = '2026-03-01T00:00:00.000Z' WHERE id = 'm1'",
+        );
+
+        let stats = import_row(&db, row("edited on a peer", "2026-02-01T00:00:00.000Z"));
+
+        let memory = &db.get(&["m1"]).unwrap()[0].memory;
+        assert_eq!(memory.content, "edited here");
+        assert_eq!(memory.updated_at, "2026-03-01T00:00:00.000Z");
+        assert_eq!((stats.memories_updated, stats.memories_skipped), (0, 1));
     }
 
     #[test]

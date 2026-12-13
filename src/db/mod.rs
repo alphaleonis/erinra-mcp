@@ -6,13 +6,15 @@ mod ops_core;
 mod ops_search;
 mod ops_sync;
 mod search;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod types;
 
 use std::path::Path;
 use std::sync::Once;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 /// Current schema version. Increment when adding migrations.
 const SCHEMA_VERSION: u32 = 3;
@@ -140,6 +142,15 @@ impl Database {
     /// Returns a reference to the underlying connection.
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Starts a transaction for a write operation. It takes the write lock at once, and waits up to
+    /// `busy_timeout` for it.
+    ///
+    /// A deferred transaction that has already read does not wait: its first write fails while
+    /// another connection holds the lock. The `write_lock` tests in `ops_core` cover this.
+    pub(crate) fn write_transaction(&self) -> rusqlite::Result<Transaction<'_>> {
+        Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
     }
 
     /// Maximum content size in bytes.

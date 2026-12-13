@@ -1,9 +1,10 @@
 //! CRUD operations for memories, tags, projects, and links.
 //!
-//! All mutating operations use `unchecked_transaction()` rather than `transaction()` because
-//! `Database` exposes only `&self` (not `&mut self`), and rusqlite's `transaction()` requires
-//! `&mut Connection`. `unchecked_transaction()` skips the compile-time exclusivity check but
-//! is safe here since each method runs to completion before returning.
+//! Every operation that writes starts with [`Database::write_transaction`]. A transaction that only
+//! reads starts with `unchecked_transaction()`, which takes no write lock. Both work on a shared
+//! `&Connection`, because `Database` exposes only `&self`. They skip the compile-time check that a
+//! connection has no other open transaction. That is safe here, since each method closes its
+//! transaction before it returns.
 
 use std::collections::HashSet;
 
@@ -46,7 +47,7 @@ impl Database {
         let id = Uuid::new_v4().to_string();
         let emb_bytes = embedding_to_bytes(p.embedding);
 
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         tx.execute(
             "INSERT INTO memories (id, content, type, embedding) VALUES (?1, ?2, ?3, ?4)",
@@ -121,7 +122,7 @@ impl Database {
             }
         }
 
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         // Verify the memory exists and is not archived.
         let archived_at: Option<Option<String>> = tx
@@ -246,7 +247,7 @@ impl Database {
 
     /// Soft-delete a memory by setting archived_at. Creates a tombstone for sync.
     pub fn archive(&self, id: &str) -> DbResult<ArchiveResult> {
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         let archived_at: Option<Option<String>> = tx
             .query_row(
@@ -296,7 +297,7 @@ impl Database {
     /// action `'unarchived'`. Returns `NotArchived` if the memory is already
     /// active, `NotFound` if the ID doesn't exist.
     pub fn unarchive(&self, id: &str) -> DbResult<UnarchiveResult> {
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         let archived_at: Option<Option<String>> = tx
             .query_row(
@@ -563,7 +564,7 @@ impl Database {
             });
         }
 
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         // Verify all sources exist and are not archived.
         for &source_id in p.source_ids {
@@ -667,7 +668,7 @@ impl Database {
             });
         }
 
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         // Validate both memories exist, and note whether each is archived.
         let is_archived = |label: &'static str, mem_id: &str| -> DbResult<bool> {
@@ -742,7 +743,7 @@ impl Database {
 
     /// Remove a link by its ID. Creates a tombstone for sync. Returns count removed.
     pub fn unlink_by_id(&self, link_id: &str) -> DbResult<usize> {
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         let removed = tx.execute("DELETE FROM links WHERE id = ?1", [link_id])?;
 
@@ -771,7 +772,7 @@ impl Database {
         target_id: &str,
         relation: &str,
     ) -> DbResult<usize> {
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
 
         // Collect IDs of links to delete (for tombstones).
         let link_ids: Vec<String> = {
@@ -998,7 +999,7 @@ impl Database {
     /// Used by the reembed command.
     pub fn update_embedding(&self, id: &str, embedding: &[f32]) -> DbResult<()> {
         let emb_bytes = embedding_to_bytes(embedding);
-        let tx = self.conn().unchecked_transaction()?;
+        let tx = self.write_transaction()?;
         let updated = tx.execute(
             "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND archived_at IS NULL",
             rusqlite::params![emb_bytes, id],
@@ -1035,6 +1036,7 @@ impl Database {
 mod tests {
     use super::*;
     use crate::db::DbConfig;
+    use crate::db::test_support::hold_write_lock_elsewhere;
     use crate::embedding::{Embedder, MockEmbedder};
 
     fn test_db() -> Database {
@@ -1047,6 +1049,135 @@ mod tests {
 
     fn test_embedding(embedder: &MockEmbedder, text: &str) -> Vec<f32> {
         embedder.embed_documents(&[text]).unwrap().remove(0)
+    }
+
+    // ── write lock tests ─────────────────────────────────────────────────
+
+    /// Each operation starts on a fresh file database with the memories `source` and `target`, the
+    /// archived memory `archived`, and the link `l1` from `source` to `target`.
+    #[test]
+    fn write_operations_wait_for_write_lock_of_another_connection() {
+        const T: &str = "2026-01-01T00:00:00.000Z";
+        let embedding = test_embedding(&mock_embedder(), "memory");
+        let import = |db: &Database, id: &str, archived_at: Option<&str>| {
+            db.import_memory(&ImportMemoryParams {
+                id,
+                content: "memory",
+                memory_type: None,
+                projects: &[],
+                tags: &[],
+                created_at: T,
+                updated_at: T,
+                archived_at,
+                embedding: &embedding,
+            })
+        };
+        let import_link = |db: &Database, id: &str, relation: &str| {
+            db.import_link(&Link {
+                id: id.into(),
+                source_id: "source".into(),
+                target_id: "target".into(),
+                relation: relation.into(),
+                created_at: T.into(),
+                content: None,
+            })
+        };
+
+        // Returns whether the operation wrote something.
+        type Operation<'a> = &'a dyn Fn(&Database) -> DbResult<bool>;
+        let operations: [(&str, Operation); 13] = [
+            ("store", &|db| {
+                db.store(&StoreParams {
+                    content: "new",
+                    memory_type: None,
+                    projects: &[],
+                    tags: &[],
+                    links: &[("target", "related_to")],
+                    embedding: &embedding,
+                })
+                .map(|_| true)
+            }),
+            ("update", &|db| {
+                db.update(
+                    "source",
+                    &UpdateParams {
+                        content: None,
+                        memory_type: FieldUpdate::Set("fact"),
+                        projects: None,
+                        tags: None,
+                        embedding: None,
+                    },
+                )
+                .map(|_| true)
+            }),
+            ("archive", &|db| db.archive("source").map(|_| true)),
+            ("unarchive", &|db| db.unarchive("archived").map(|_| true)),
+            ("merge", &|db| {
+                db.merge(&MergeParams {
+                    source_ids: &["source", "target"],
+                    content: "merged",
+                    memory_type: None,
+                    projects: &[],
+                    tags: &[],
+                    embedding: &embedding,
+                })
+                .map(|_| true)
+            }),
+            ("link", &|db| {
+                db.link("source", "target", "supports").map(|_| true)
+            }),
+            ("unlink_by_id", &|db| {
+                db.unlink_by_id("l1").map(|removed| removed == 1)
+            }),
+            ("unlink_by_endpoints", &|db| {
+                db.unlink_by_endpoints("source", "target", "related_to")
+                    .map(|removed| removed == 1)
+            }),
+            ("update_embedding", &|db| {
+                db.update_embedding("source", &embedding).map(|()| true)
+            }),
+            ("import_memory", &|db| {
+                import(db, "imported", None).map(|action| action == ImportAction::Inserted)
+            }),
+            ("import_link", &|db| {
+                import_link(db, "l2", "supports").map(|action| action == ImportAction::Inserted)
+            }),
+            ("apply_tombstone to a memory", &|db| {
+                db.apply_tombstone(&Tombstone {
+                    entity_type: EntityType::Memory,
+                    entity_id: "source".into(),
+                    action: TombstoneAction::Archived,
+                    timestamp: T.into(),
+                })
+            }),
+            ("apply_tombstone to a link", &|db| {
+                db.apply_tombstone(&Tombstone {
+                    entity_type: EntityType::Link,
+                    entity_id: "l1".into(),
+                    action: TombstoneAction::Deleted,
+                    timestamp: T.into(),
+                })
+            }),
+        ];
+
+        let mut failures = Vec::new();
+        for (name, operation) in operations {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db.sqlite");
+            let mut db = Database::open(&path, &DbConfig::default()).unwrap();
+            import(&db, "source", None).unwrap();
+            import(&db, "target", None).unwrap();
+            import(&db, "archived", Some(T)).unwrap();
+            import_link(&db, "l1", "related_to").unwrap();
+            hold_write_lock_elsewhere(&mut db, "");
+
+            match operation(&db) {
+                Ok(true) => {}
+                Ok(false) => failures.push(format!("{name}: wrote nothing")),
+                Err(e) => failures.push(format!("{name}: {e}")),
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     // ── store tests ──────────────────────────────────────────────────────
