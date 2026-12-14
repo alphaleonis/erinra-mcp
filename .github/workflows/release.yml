@@ -164,7 +164,9 @@ jobs:
             erinra-${{ inputs.version }}-*.zip
 
   cleanup:
-    if: ${{ failure() }}
+    # `validate` creates the tag in its last step. When it fails, the tag and the release of this
+    # version, if any, belong to an earlier run.
+    if: ${{ failure() && needs.validate.result == 'success' }}
     needs: [validate, build, release]
     runs-on: ubuntu-latest
     steps:
