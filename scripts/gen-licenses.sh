@@ -3,13 +3,14 @@
 set -euo pipefail
 
 OUT="THIRD_PARTY_LICENSES.txt"
+PYTHON=$(command -v python || command -v python3) || { echo "python not found" >&2; exit 1; }
 
 echo "Generating Rust dependency licenses..."
 cargo about generate about.hbs -o "$OUT"
 
 echo "Appending npm production dependency licenses..."
 cd web
-npx --yes license-checker@25 --production --json 2>/dev/null | python -c "
+npx --yes license-checker@25 --production --json 2>/dev/null | "$PYTHON" -c "
 import json, sys
 data = json.load(sys.stdin)
 for name, info in sorted(data.items()):

@@ -8,7 +8,7 @@ In Claude Code, `/release v0.4.0` walks through all of the steps below. It asks 
 
 - Push access to the repository
 - A changelog entry for the version being released (stable releases only)
-- For license generation, `cargo-about` (`cargo install cargo-about --features cli`) and a command named `python`
+- For license generation, `cargo-about` (`cargo install cargo-about --features cli`) and Python 3
 
 ## Steps
 

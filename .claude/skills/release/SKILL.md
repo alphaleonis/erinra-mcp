@@ -71,7 +71,7 @@ cargo update --workspace --offline
 git diff --text -- Cargo.toml Cargo.lock
 ```
 
-Regenerate the third-party licenses. The crate ships the committed `THIRD_PARTY_LICENSES.txt`, so a stale file reaches everyone who installs from crates.io. It needs `cargo-about` and a command named `python`. When either is missing, stop and ask the maintainer how to provide it.
+Regenerate the third-party licenses. The crate ships the committed `THIRD_PARTY_LICENSES.txt`, so a stale file reaches everyone who installs from crates.io. It needs `cargo-about` and Python 3. When either is missing, stop and ask the maintainer how to provide it.
 
 ```sh
 mise run licenses
