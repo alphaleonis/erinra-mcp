@@ -94,7 +94,7 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - uses: jdx/mise-action@v4
+      - uses: jdx/mise-action@v5
 
       - name: Install cargo-binstall
         uses: cargo-bins/cargo-binstall@main
