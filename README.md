@@ -304,7 +304,7 @@ bind = "127.0.0.1"                   # Bind address
 
 ```toml
 [sync]
-enabled = false                      # Enable background sync in serve mode
+enabled = false                      # Enable background sync in serve and the daemon
 sync_dir = "~/.erinra/sync"         # Directory for sync exports/imports
 filename = "{hostname}"              # Export filename template
 format = "jsonl.gz"                  # Export format: jsonl or jsonl.gz
@@ -356,7 +356,7 @@ Erinra supports syncing memories between machines via a shared folder (e.g., Syn
 
 3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). When two machines hold the same link (same source, target and relation), the newest one is kept on every machine, and a deleted link does not come back over the link that replaced it. Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
 
-**Known limitation:** background sync does not run in the shared daemon or in a `serve` that relays to it (see [Shared Daemon](#shared-daemon)). Only a standalone `serve` syncs in the background, which includes the `serve --web` that started the daemon. While only relaying sessions run, nothing is exported or imported, and `restore_on_start` and `export_on_exit` have no effect on them. Run `erinra sync` to sync by hand.
+Background sync runs in a standalone `serve` and in the [shared daemon](#shared-daemon). A `serve` that relays to the daemon runs no sync of its own, because the daemon syncs the database. For the daemon, `restore_on_start` and `export_on_exit` apply when the daemon starts and stops, not to each session. The daemon reads the sync settings when it starts, so restart it after you change them.
 
 When you change `sync.format` on a machine, it exports to a new file with the new extension. Its old file stays in the sync directory, and you can delete it.
 
@@ -376,7 +376,7 @@ erinra serve          # detects daemon, skips model loading
 
 If the daemon is unavailable, `serve` falls back to standalone mode transparently.
 
-The daemon does not run background sync, and neither does a relaying `serve` (see [Multi-Machine Sync](#multi-machine-sync)).
+The daemon also runs background sync when `sync.enabled` is set (see [Multi-Machine Sync](#multi-machine-sync)).
 
 ## Data Storage
 

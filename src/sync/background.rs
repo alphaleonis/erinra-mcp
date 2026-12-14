@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -337,6 +337,30 @@ pub fn restore_on_start(
         );
     }
     failures
+}
+
+/// Starts background sync for a server process, or returns None when sync is disabled.
+///
+/// With `restore_on_start`, it imports the peer files before it returns.
+pub async fn start_if_enabled(
+    db: Arc<Mutex<Database>>,
+    embedder: Arc<dyn Embedder>,
+    config: &SyncConfig,
+) -> Result<Option<SyncHandle>> {
+    if !config.enabled {
+        tracing::debug!("background sync disabled");
+        return Ok(None);
+    }
+    let failures = if config.restore_on_start {
+        let db = db.lock().expect("db mutex poisoned");
+        restore_on_start(&db, embedder.as_ref(), config)
+    } else {
+        PeerFailures::default()
+    };
+    let handle = SyncHandle::start(db, embedder, config.clone(), failures)
+        .await
+        .context("failed to start background sync")?;
+    Ok(Some(handle))
 }
 
 /// Import the given peer files, and update `failures` with the result of each.
@@ -1109,6 +1133,46 @@ mod tests {
         let contents = String::from_utf8(updated_content).unwrap();
         assert!(contents.contains("periodic memory"));
 
+        handle.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_if_enabled_starts_nothing_when_sync_is_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_sync_config(dir.path());
+        config.enabled = false;
+        config.restore_on_start = true;
+
+        let handle = start_if_enabled(
+            Arc::new(Mutex::new(test_db())),
+            Arc::new(mock_embedder()),
+            &config,
+        )
+        .await
+        .unwrap();
+
+        assert!(handle.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_if_enabled_restores_peers_before_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = test_db();
+        store_test_memory(&peer, "peer memory");
+        let records = export_to_bytes(&peer, &ExportOptions::default()).unwrap();
+        std::fs::write(dir.path().join("peer.jsonl"), records).unwrap();
+        let mut config = test_sync_config(dir.path());
+        config.restore_on_start = true;
+        let db = Arc::new(Mutex::new(test_db()));
+
+        let handle = start_if_enabled(db.clone(), Arc::new(mock_embedder()), &config)
+            .await
+            .unwrap()
+            .expect("sync is enabled");
+
+        let local = export_to_bytes(&db.lock().unwrap(), &ExportOptions::default()).unwrap();
+        assert!(String::from_utf8(local).unwrap().contains("peer memory"));
         handle.shutdown().await.unwrap();
     }
 

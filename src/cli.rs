@@ -129,30 +129,8 @@ pub async fn serve(
 
     let reranker = load_reranker(&config.reranker, data_dir).await?;
 
-    // restore_on_start: import peer exports before MCP server starts
-    let sync_failures = if config.sync.enabled && config.sync.restore_on_start {
-        let db_lock = db.lock().expect("db mutex poisoned");
-        sync::background::restore_on_start(&db_lock, embedder.as_ref(), &config.sync)
-    } else {
-        sync::background::PeerFailures::default()
-    };
-
-    // Start background sync (only if sync is enabled)
-    let sync_handle = if config.sync.enabled {
-        Some(
-            sync::background::SyncHandle::start(
-                db.clone(),
-                embedder.clone(),
-                config.sync.clone(),
-                sync_failures,
-            )
-            .await
-            .context("failed to start background sync")?,
-        )
-    } else {
-        tracing::debug!("background sync disabled");
-        None
-    };
+    let sync_handle =
+        sync::background::start_if_enabled(db.clone(), embedder.clone(), &config.sync).await?;
 
     let service = MemoryService::new(db, embedder, reranker, ServiceConfig::from(&config));
 
@@ -795,12 +773,13 @@ pub async fn run_daemon(
 
     let reranker = load_reranker(&config.reranker, data_dir).await?;
 
-    let service = MemoryService::new(
-        Arc::new(Mutex::new(db)),
-        embedder,
-        reranker,
-        ServiceConfig::from(config),
-    );
+    let db = Arc::new(Mutex::new(db));
+
+    // Relaying `serve` sessions run no sync of their own, so the daemon syncs for them.
+    let sync_handle =
+        sync::background::start_if_enabled(db.clone(), embedder.clone(), &config.sync).await?;
+
+    let service = MemoryService::new(db, embedder, reranker, ServiceConfig::from(config));
 
     let opts = web::ServeOptions {
         open_browser: false,
@@ -840,35 +819,47 @@ pub async fn run_daemon(
     // Run server until SIGTERM or sweep decides to stop.
     // The daemon ignores SIGINT (Ctrl-C) — it's detached from the terminal's
     // process group, so Ctrl-C only affects the foreground dash/serve process.
+    let server_result: Result<()>;
+
     #[cfg(unix)]
     {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            result = server => { result?; }
+        server_result = tokio::select! {
+            result = server => result,
             _ = sigterm.recv() => {
                 tracing::info!("daemon received SIGTERM, shutting down");
+                Ok(())
             }
             _ = sweep_handle => {
                 tracing::info!("daemon sweep triggered shutdown");
+                Ok(())
             }
-        }
+        };
     }
 
     #[cfg(not(unix))]
     {
-        tokio::select! {
-            result = server => { result?; }
+        server_result = tokio::select! {
+            result = server => result,
             _ = sweep_handle => {
                 tracing::info!("daemon sweep triggered shutdown");
+                Ok(())
             }
-        }
+        };
     }
 
-    // Clean up state file on exit.
+    // Clean up state file on exit. This comes before the sync shutdown, which can take a while, so
+    // that no new session relays to a daemon that has stopped serving.
     let _ = web::daemon::update_state(data_dir, |_| None);
 
-    Ok(())
+    let sync_result = match sync_handle {
+        Some(handle) => handle.shutdown().await.context("sync shutdown failed"),
+        None => Ok(()),
+    };
+
+    server_result?;
+    sync_result
 }
 
 /// Initialize tracing subscriber with stderr output and optional file logging, then log the
