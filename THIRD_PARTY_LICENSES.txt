@@ -2487,11 +2487,6 @@ MIT
 https://github.com/wooorm/bcp-47
 Copyright Titus Wormer
 ----------------------------------------------------------------------
-cssesc@3.0.0
-MIT
-https://github.com/mathiasbynens/cssesc
-Copyright Mathias Bynens
-----------------------------------------------------------------------
 data-urls@8.0.0
 MIT
 https://github.com/jsdom/data-urls
@@ -2570,7 +2565,7 @@ MIT
 https://github.com/inikulin/parse5
 Copyright Ivan Nikulin
 ----------------------------------------------------------------------
-postcss-selector-parser@6.0.10
+postcss-selector-parser@6.1.6
 MIT
 https://github.com/postcss/postcss-selector-parser
 ----------------------------------------------------------------------
