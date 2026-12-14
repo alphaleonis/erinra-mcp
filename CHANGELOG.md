@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+## v0.4.0 - 2026-12-14
+
 ### Fixed
 - Sync import no longer lets an older archive or unarchive from another machine's file undo a newer one made locally. Previously, unarchiving a memory could be reverted when a machine that had synced the earlier archive re-exported it, and the stale archive then spread to every machine; the same held for an archive undone by an older unarchive.
 - Sync import no longer fails when two machines hold the same link under different IDs, for example after a link was deleted and recreated on one machine, or created on both. Previously the import stopped at that link with a `UNIQUE constraint failed` error, so archives, unarchives and deletions from that machine stopped arriving. The newest link is now kept on every machine, and a link that was deleted and recreated is kept even if the deleted one has a later creation time, for example because the machines' clocks differ.
@@ -26,7 +28,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - Dependency updates: rusqlite 0.44 (bundled SQLite 3.55), notify 9, sysinfo 0.40, rmcp 3.13, fastembed 7.8, plus compatible updates across the Rust and dashboard dependency trees. Search results can differ slightly from v0.3.0 for the same query; `erinra reembed` recomputes stored embeddings with the new runtime.
-- The dashboard is built with Node 26, SvelteKit 3, Vite 8 and TypeScript 6.
+- The dashboard is built with Node 26, SvelteKit 3, Vite 8 and TypeScript 6. Installing Erinra from source, which `cargo install` does, needs Node.js 22.22.2 or later in the 22 line, 24.15 or later in the 24 line, or 26 or later.
 - An `ERINRA_*` environment variable with a value that does not parse (e.g. `ERINRA_WEB_PORT=abc`, or `ERINRA_SYNC_ENABLED=1` instead of `true`) now fails config loading with an error naming the variable. Previously the value was ignored with a log warning.
 - A `supersedes` link, created with `link` or through `store`'s `links`, now archives the target memory in the same step, as `merge` does, so the replaced memory no longer shows up in default `search`, `list`, `context` or `store` similar results. It stays reachable through `get` and `include_archived`, and the archive syncs to other machines. `unlink` does not unarchive it; use the `unarchive` tool or the dashboard's unarchive. Linking to an already-archived memory leaves it archived. A separate `archive` call after a `supersedes` link is no longer needed, and it fails because the memory is already archived. A `supersedes` link from an archived memory to an active one is rejected, because it would hide both.
 - The sync formats `json` and `json.gz` are deprecated. They still work and keep their file extension, but their content is the same as that of `jsonl` and `jsonl.gz`: one JSON record per line. Erinra logs a warning at startup when one is set, in `config.toml` or through `ERINRA_SYNC_FORMAT`, that names the format to use instead. After you change the format, the machine's old file stays in the sync directory, and you can delete it.

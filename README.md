@@ -22,6 +22,8 @@ Erinra stores, indexes, and retrieves memories via the [Model Context Protocol](
 
 ## Quick Start
 
+All three ways to install build Erinra from source, including the web dashboard. They need Rust 1.95 or later and [Node.js](https://nodejs.org/) 22.22.2 or later in the 22 line, 24.15 or later in the 24 line, or 26 or later.
+
 ### Install from crates.io
 
 ```bash
@@ -35,8 +37,6 @@ cargo install --git https://github.com/alphaleonis/erinra-mcp.git
 ```
 
 ### Or build from source
-
-Requires [Node.js](https://nodejs.org/) (for building the web dashboard frontend).
 
 ```bash
 git clone https://github.com/alphaleonis/erinra-mcp.git
@@ -119,7 +119,7 @@ Starts the MCP server on stdio transport. When a web dashboard daemon is running
 erinra dash [OPTIONS]
 ```
 
-Starts (or joins) the background daemon and opens the dashboard in a browser. The daemon process is ref-counted -- it stays alive while any `serve --web` or `dash` process is running, and shuts down automatically when all clients exit.
+Starts (or joins) the background daemon and opens the dashboard in a browser. The daemon process is ref-counted -- it stays alive while any `serve --web`, `dash` or relaying `serve` process is running, and shuts down automatically when all clients exit.
 
 | Option | Description |
 |--------|-------------|
@@ -189,6 +189,12 @@ erinra status
 
 ```
 erinra models
+```
+
+### `licenses` -- Print third-party license notices
+
+```
+erinra licenses
 ```
 
 ## Configuration
@@ -350,6 +356,8 @@ Erinra supports syncing memories between machines via a shared folder (e.g., Syn
 
 3. Each machine exports to a machine-specific file (named by hostname) and imports others' exports. Conflict resolution uses last-write-wins (newer `updated_at` wins, local wins on tie). When two machines hold the same link (same source, target and relation), the newest one is kept on every machine, and a deleted link does not come back over the link that replaced it. Tombstones propagate archives and deletes across machines, and they never expire. You can therefore leave the file of a machine you no longer use in the sync directory.
 
+**Known limitation:** background sync does not run in the shared daemon or in a `serve` that relays to it (see [Shared Daemon](#shared-daemon)). Only a standalone `serve` syncs in the background, which includes the `serve --web` that started the daemon. While only relaying sessions run, nothing is exported or imported, and `restore_on_start` and `export_on_exit` have no effect on them. Run `erinra sync` to sync by hand.
+
 When you change `sync.format` on a machine, it exports to a new file with the new extension. Its old file stays in the sync directory, and you can delete it.
 
 ## Shared Daemon
@@ -368,13 +376,15 @@ erinra serve          # detects daemon, skips model loading
 
 If the daemon is unavailable, `serve` falls back to standalone mode transparently.
 
+The daemon does not run background sync, and neither does a relaying `serve` (see [Multi-Machine Sync](#multi-machine-sync)).
+
 ## Data Storage
 
 All data is stored in `~/.erinra/db.sqlite`. The schema uses:
 
 - **memories** -- content, type, projects, tags, timestamps, access counts
 - **links** -- directed relationships between memories (e.g., `supersedes`, `related_to`, `caused_by`)
-- **tombstones** -- tracks archived/deleted entities for sync convergence
+- **tombstones** -- records of archives, unarchives and deletions for sync convergence
 - **FTS5 index** -- full-text search on memory content
 - **sqlite-vec index** -- vector similarity search on embeddings
 
@@ -385,7 +395,7 @@ Embeddings are generated locally using fastembed (ONNX runtime) and are never se
 ```
 erinra/
   src/
-    main.rs         # CLI entry point (clap): serve, export, import, sync, reembed, status, dash, models
+    main.rs         # CLI entry point (clap): serve, export, import, sync, reembed, status, dash, models, licenses
     config.rs       # TOML config with env var overrides and validation
     reembed.rs      # Replaces all embeddings with those of another model
     relay.rs        # Stdio-to-HTTP relay for shared daemon mode

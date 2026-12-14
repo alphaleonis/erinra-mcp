@@ -56,7 +56,7 @@ The workflow will:
 7. Extract release notes from the changelog (or generate a placeholder for pre-releases)
 8. Create a GitHub Release with the archives attached. It is public at once, not a draft.
 
-If a step fails after the tag was created, the workflow deletes the tag and the release again.
+If a step fails after the tag was created, the workflow deletes the tag and the release again. A canceled run leaves them, and a new run refuses a version whose tag exists.
 
 ### 3. Review
 

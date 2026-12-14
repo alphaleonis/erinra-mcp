@@ -1589,7 +1589,7 @@ MIT License
 https://github.com/Spxg/sqlite-wasm-rs
 Copyright [Spxg <noz@live.com>]
 ----------------------------------------------------------------------
-erinra 0.3.0
+erinra 0.4.0
 MIT License
 https://github.com/alphaleonis/erinra-mcp
 
